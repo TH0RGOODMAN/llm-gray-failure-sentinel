@@ -1,0 +1,256 @@
+{
+  "slo_criteria": {
+    "ttft_max_ms": 420.0,
+    "tpot_max_ms": 22.96
+  },
+  "injected_gray_fault": {
+    "prefill_add_ms": 320.0,
+    "per_token_add_ms": 26.0
+  },
+  "aggregated_3seeds": {
+    "round_robin": {
+      "overall_slo_pct": {
+        "mean": 2.38,
+        "std": 0.0
+      },
+      "phase2_slo_pct": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "e2e_p50_ms": {
+        "mean": 1522.62,
+        "std": 0.53
+      },
+      "e2e_p95_ms": {
+        "mean": 1928.26,
+        "std": 0.98
+      },
+      "e2e_p99_ms": {
+        "mean": 1933.82,
+        "std": 1.64
+      },
+      "tpot_p95_ms": {
+        "mean": 26.65,
+        "std": 0.01
+      },
+      "phase2_straggler_leak_pct": {
+        "mean": 48.72,
+        "std": 0.0
+      },
+      "phase3_recovered_r1_share_pct": {
+        "mean": 53.33,
+        "std": 0.0
+      }
+    },
+    "least_inflight": {
+      "overall_slo_pct": {
+        "mean": 2.38,
+        "std": 0.0
+      },
+      "phase2_slo_pct": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "e2e_p50_ms": {
+        "mean": 1522.81,
+        "std": 0.6
+      },
+      "e2e_p95_ms": {
+        "mean": 1927.89,
+        "std": 1.77
+      },
+      "e2e_p99_ms": {
+        "mean": 1932.95,
+        "std": 2.11
+      },
+      "tpot_p95_ms": {
+        "mean": 26.64,
+        "std": 0.01
+      },
+      "phase2_straggler_leak_pct": {
+        "mean": 48.72,
+        "std": 0.0
+      },
+      "phase3_recovered_r1_share_pct": {
+        "mean": 53.33,
+        "std": 0.0
+      }
+    },
+    "sentinel": {
+      "overall_slo_pct": {
+        "mean": 55.95,
+        "std": 5.91
+      },
+      "phase2_slo_pct": {
+        "mean": 58.97,
+        "std": 9.13
+      },
+      "e2e_p50_ms": {
+        "mean": 1231.11,
+        "std": 95.83
+      },
+      "e2e_p95_ms": {
+        "mean": 1866.25,
+        "std": 2.95
+      },
+      "e2e_p99_ms": {
+        "mean": 1917.45,
+        "std": 5.91
+      },
+      "tpot_p95_ms": {
+        "mean": 26.61,
+        "std": 0.01
+      },
+      "phase2_straggler_leak_pct": {
+        "mean": 19.66,
+        "std": 2.42
+      },
+      "phase3_recovered_r1_share_pct": {
+        "mean": 53.33,
+        "std": 21.77
+      }
+    }
+  },
+  "per_seed_runs": [
+    {
+      "seed": 101,
+      "policy": "round_robin",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1523.26,
+      "e2e_p95_ms": 1928.09,
+      "e2e_p99_ms": 1934.67,
+      "tpot_p95_ms": 26.66,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 101,
+      "policy": "least_inflight",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1523.66,
+      "e2e_p95_ms": 1929.85,
+      "e2e_p99_ms": 1932.96,
+      "tpot_p95_ms": 26.63,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 101,
+      "policy": "sentinel",
+      "overall_slo_pct": 64.29,
+      "phase2_slo_pct": 66.67,
+      "e2e_p50_ms": 1095.62,
+      "e2e_p95_ms": 1862.77,
+      "e2e_p99_ms": 1924.95,
+      "tpot_p95_ms": 26.62,
+      "phase2_straggler_leak_pct": 17.95,
+      "phase3_recovered_r1_share_pct": 26.67
+    },
+    {
+      "seed": 102,
+      "policy": "round_robin",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1521.97,
+      "e2e_p95_ms": 1929.53,
+      "e2e_p99_ms": 1935.26,
+      "tpot_p95_ms": 26.64,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 102,
+      "policy": "least_inflight",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1522.34,
+      "e2e_p95_ms": 1928.27,
+      "e2e_p99_ms": 1935.53,
+      "tpot_p95_ms": 26.65,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 102,
+      "policy": "sentinel",
+      "overall_slo_pct": 51.19,
+      "phase2_slo_pct": 64.1,
+      "e2e_p50_ms": 1301.28,
+      "e2e_p95_ms": 1869.98,
+      "e2e_p99_ms": 1910.52,
+      "tpot_p95_ms": 26.6,
+      "phase2_straggler_leak_pct": 17.95,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 103,
+      "policy": "round_robin",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1522.62,
+      "e2e_p95_ms": 1927.15,
+      "e2e_p99_ms": 1931.52,
+      "tpot_p95_ms": 26.65,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 103,
+      "policy": "least_inflight",
+      "overall_slo_pct": 2.38,
+      "phase2_slo_pct": 0.0,
+      "e2e_p50_ms": 1522.43,
+      "e2e_p95_ms": 1925.56,
+      "e2e_p99_ms": 1930.35,
+      "tpot_p95_ms": 26.63,
+      "phase2_straggler_leak_pct": 48.72,
+      "phase3_recovered_r1_share_pct": 53.33
+    },
+    {
+      "seed": 103,
+      "policy": "sentinel",
+      "overall_slo_pct": 52.38,
+      "phase2_slo_pct": 46.15,
+      "e2e_p50_ms": 1296.44,
+      "e2e_p95_ms": 1865.99,
+      "e2e_p99_ms": 1916.87,
+      "tpot_p95_ms": 26.62,
+      "phase2_straggler_leak_pct": 23.08,
+      "phase3_recovered_r1_share_pct": 80.0
+    }
+  ],
+  "canary_tradeoff_curve": [
+    {
+      "canary_interval_s": 1.0,
+      "fault_window_probe_leak_pct": 34.62,
+      "mean_recovery_lag_s": 1.2
+    },
+    {
+      "canary_interval_s": 2.0,
+      "fault_window_probe_leak_pct": 17.31,
+      "mean_recovery_lag_s": 1.75
+    },
+    {
+      "canary_interval_s": 2.4,
+      "fault_window_probe_leak_pct": 14.42,
+      "mean_recovery_lag_s": 1.97
+    },
+    {
+      "canary_interval_s": 4.0,
+      "fault_window_probe_leak_pct": 8.65,
+      "mean_recovery_lag_s": 2.85
+    },
+    {
+      "canary_interval_s": 6.0,
+      "fault_window_probe_leak_pct": 5.77,
+      "mean_recovery_lag_s": 3.95
+    },
+    {
+      "canary_interval_s": 10.0,
+      "fault_window_probe_leak_pct": 3.46,
+      "mean_recovery_lag_s": 6.15
+    }
+  ]
+}

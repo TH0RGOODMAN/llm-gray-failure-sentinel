@@ -1,0 +1,85 @@
+{
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_util_pct": 0.0,
+    "mem_bw_util_pct": 0.0,
+    "power_w": 86.25,
+    "sm_clock_mhz": 2430.0,
+    "temp_c": 49.0,
+    "mem_used_mib": 36338.0,
+    "mem_total_mib": 97887.0
+  },
+  "baseline_ttft_ms": 91.61,
+  "baseline_tpot_ms": 12.41,
+  "regime_summaries": {
+    "HEALTHY": {
+      "count": 28,
+      "ttft_p50_ms": 91.61,
+      "ttft_p95_ms": 122.33,
+      "tpot_p50_ms": 12.41,
+      "tpot_p95_ms": 12.8,
+      "itl_p95_median_ms": 16.43,
+      "mean_gpu_util_pct": 99.3,
+      "mean_mem_bw_util_pct": 74.9,
+      "mean_power_w": 363.5,
+      "mean_sm_clock_mhz": 2378.0
+    },
+    "SM_COMPUTE_CONTENTION": {
+      "count": 28,
+      "ttft_p50_ms": 191.09,
+      "ttft_p95_ms": 255.91,
+      "tpot_p50_ms": 25.66,
+      "tpot_p95_ms": 26.41,
+      "itl_p95_median_ms": 33.69,
+      "mean_gpu_util_pct": 100.0,
+      "mean_mem_bw_util_pct": 47.5,
+      "mean_power_w": 508.6,
+      "mean_sm_clock_mhz": 2381.0
+    },
+    "VRAM_BW_DEGRADATION": {
+      "count": 28,
+      "ttft_p50_ms": 194.99,
+      "ttft_p95_ms": 269.53,
+      "tpot_p50_ms": 26.63,
+      "tpot_p95_ms": 27.48,
+      "itl_p95_median_ms": 45.92,
+      "mean_gpu_util_pct": 100.0,
+      "mean_mem_bw_util_pct": 81.0,
+      "mean_power_w": 325.4,
+      "mean_sm_clock_mhz": 2421.0
+    },
+    "PCIE_DMA_OR_HOST_STALL": {
+      "count": 28,
+      "ttft_p50_ms": 91.63,
+      "ttft_p95_ms": 107.81,
+      "tpot_p50_ms": 13.84,
+      "tpot_p95_ms": 14.28,
+      "itl_p95_median_ms": 23.16,
+      "mean_gpu_util_pct": 98.4,
+      "mean_mem_bw_util_pct": 66.9,
+      "mean_power_w": 322.7,
+      "mean_sm_clock_mhz": 2415.0
+    }
+  },
+  "classifier_accuracy_pct": 56.25,
+  "total_samples": 112,
+  "confusion_matrix": {
+    "HEALTHY": {
+      "PCIE_DMA_OR_HOST_STALL": 14,
+      "HEALTHY": 13,
+      "SM_COMPUTE_CONTENTION": 1
+    },
+    "SM_COMPUTE_CONTENTION": {
+      "VRAM_BW_DEGRADATION": 27,
+      "SM_COMPUTE_CONTENTION": 1
+    },
+    "VRAM_BW_DEGRADATION": {
+      "VRAM_BW_DEGRADATION": 26,
+      "SM_COMPUTE_CONTENTION": 2
+    },
+    "PCIE_DMA_OR_HOST_STALL": {
+      "PCIE_DMA_OR_HOST_STALL": 23,
+      "HEALTHY": 5
+    }
+  }
+}
