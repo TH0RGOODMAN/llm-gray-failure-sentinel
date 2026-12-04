@@ -1,5 +1,7 @@
 # Sentinel-Router：面向多副本大模型推理的跨层“灰故障”指纹诊断与自愈负载均衡器（96GB Blackwell 实测）
 
+[![CI](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml)
+
 **[English Documentation (README.md)](./README.md) | 简体中文**
 
 在大语言模型（LLM）多副本在线推理集群中，最具破坏性的往往不是显式掉卡宕机，而是**隐性“亚健康灰故障”（Gray Failure）**：受邻近算力争用、显存带宽饱和、供电/过热降频或 PCIe 通道拥塞影响，慢节点的 `/health` 探针依然返回 `200 OK`，但首字延迟（TTFT）与解码间隔（TPOT）劣化数倍，导致传统无状态轮询持续将一半流量送入慢卡。
@@ -24,7 +26,8 @@
 ## 零显卡本机 5 秒交互演示
 
 ```bash
-pip install aiohttp numpy
+pip install aiohttp numpy pytest pytest-asyncio
+pytest -v
 python src/demo_local.py
 ```
 

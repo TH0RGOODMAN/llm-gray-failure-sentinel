@@ -1,5 +1,6 @@
 # Sentinel-Router: Cross-Layer GPU Gray-Failure Fingerprinting & Self-Healing Load Balancer for Multi-Replica LLM Serving
 
+[![CI](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](./src/sentinel_router.py)
 [![Engine](https://img.shields.io/badge/Engine-Dual--Replica%20vLLM%20%7C%20OpenAI%20SSE-00A67E)](./src/run_sentinel_experiments.py)
 [![Hardware](https://img.shields.io/badge/Hardware-NVIDIA%20Blackwell%2096GB%20GDDR7-76B900?logo=nvidia&logoColor=white)](./results/exp1_fault_fingerprints.json)
@@ -90,6 +91,8 @@ llm-gray-failure-sentinel/
 │   ├── run_sentinel_experiments.py  # 96GB Blackwell CUDA fault injection & dual-vLLM benchmark
 │   ├── evaluate_metrics.py          # Auditable cross-layer & SLO evaluator on raw CSV traces
 │   └── make_figures.py              # 300-DPI PNG + vector PDF figure generator
+├── tests/
+│   └── test_sentinel_router.py      # Unit & async SSE failover/canary test suite (pytest)
 ├── results/                         # Raw 112-row Exp1 & 756-row Exp2 CSV/JSON traces
 ├── figures/                         # Publication-grade benchmark figures
 ├── requirements.txt
@@ -97,7 +100,8 @@ llm-gray-failure-sentinel/
 ```
 
 ```bash
-# 1. Run zero-GPU laptop demo
+# 1. Run automated unit & async failover test suite + zero-GPU laptop demo
+pytest -v
 python src/demo_local.py
 
 # 2. Re-verify all paper/report numbers & figures directly from raw CSV traces

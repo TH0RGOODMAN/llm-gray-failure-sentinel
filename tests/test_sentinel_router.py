@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""
+Unit & Async Integration Test Suite for `Sentinel-Router` (`llm-gray-failure-sentinel`)
+=======================================================================================
+Covers:
+1. Orthogonal fault-mode classification boundaries (`HEALTHY`, `VRAM_BW_DEGRADATION`,
+   `SM_COMPUTE_CONTENTION`, `PCIE_DMA_OR_HOST_STALL`).
+2. `ReplicaHealthState` warmup median calibration, exponential health decay, quarantine trigger,
+   canary fast-recovery (`alpha=0.78`), and `None`/zero TPOT edge safety.
+3. `SentinelRouter.select_replica` policies (`round_robin`, `least_inflight`, `sentinel` in-flight
+   stall penalty, periodic single-request canary probing, and all-quarantined graceful fallback).
+4. Live `aiohttp` SSE streaming failover, early mid-stream TTFT quarantine, upstream connection
+   failure isolation, and auditable CSV trace metric reproduction (`91.07%` accuracy & `90.5%` SLO).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+import pytest
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT_DIR / "src"
+RES_DIR = ROOT_DIR / "results"
+sys.path.insert(0, str(SRC_DIR))
+
+import sentinel_router as sr  # noqa: E402
+
+
+async def _start_ephemeral_app(app: web.Application) -> tuple[web.AppRunner, str]:
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None and site._server.sockets
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Fault Classifier & Health State Machine Unit Tests
+# ---------------------------------------------------------------------------
+
+def test_classify_fault_mode_regimes() -> None:
+    assert sr.classify_fault_mode(1.05, 1.03, 1.12) == "HEALTHY"
+    assert sr.classify_fault_mode(1.65, 1.90, 1.35) == "VRAM_BW_DEGRADATION"
+    assert sr.classify_fault_mode(2.30, 1.20, 1.15) == "SM_COMPUTE_CONTENTION"
+    assert sr.classify_fault_mode(1.18, 1.10, 1.75) == "PCIE_DMA_OR_HOST_STALL"
+
+
+def test_replica_health_warmup_quarantine_and_fast_recovery() -> None:
+    rep = sr.ReplicaHealthState(replica_id="replica-0", url="http://127.0.0.1:8001")
+    # 5 warmup samples establish median baseline (~100ms TTFT, ~12ms TPOT)
+    for ms in (95.0, 100.0, 105.0, 98.0, 102.0):
+        rep.update_from_stream(ms, 12.0, 14.0)
+    assert rep.calibrated_samples == 5
+    assert abs(rep.baseline_ttft_ms - 100.0) < 1e-6
+    assert rep.health_score == 1.0
+    assert not rep.quarantined
+
+    # Edge safety: None TPOT / ITL must not crash
+    rep.update_from_stream(102.0, None, None)
+    assert rep.health_score >= 0.95
+
+    # Inject severe gray failure (3.5x TTFT & 3.2x TPOT) -> triggers quarantine
+    for _ in range(3):
+        rep.update_from_stream(350.0, 38.4, 46.0)
+    assert rep.quarantined
+    assert rep.health_score < 0.32
+    assert rep.diagnosed_mode == "VRAM_BW_DEGRADATION"
+
+    # Fault cleared -> fast canary recovery (eff_alpha = 0.78) lifts quarantine rapidly
+    rep.update_from_stream(101.0, 12.2, 14.5)
+    rep.update_from_stream(99.0, 12.0, 14.0)
+    assert not rep.quarantined
+    assert rep.health_score > 0.70
+    assert rep.diagnosed_mode == "HEALTHY"
+
+
+# ---------------------------------------------------------------------------
+# 2. Routing Policy, In-Flight Stall Discount & Canary Fallback Unit Tests
+# ---------------------------------------------------------------------------
+
+def test_select_replica_policies_and_edge_fallbacks() -> None:
+    cfg = sr.RouterConfig(
+        replica_urls=["http://r0", "http://r1", "http://r2"],
+        policy="round_robin",
+        canary_interval_s=1.0,
+        rng_seed=7,
+    )
+    router = sr.SentinelRouter(cfg)
+
+    # 1) Round-robin cyclic order
+    picked_rr = [router.select_replica()[0].replica_id for _ in range(6)]
+    assert picked_rr == ["replica-0", "replica-1", "replica-2"] * 2
+
+    # 2) Least-inflight tie breaking
+    router.cfg.policy = "least_inflight"
+    router.replicas[0].inflight = 2
+    router.replicas[1].inflight = 0
+    router.replicas[2].inflight = 1
+    assert router.select_replica()[0].replica_id == "replica-1"
+
+    # 3) Sentinel live in-flight stall penalty (before stream completion)
+    router.cfg.policy = "sentinel"
+    for r in router.replicas:
+        r.inflight = 0
+        r.calibrated_samples = 5
+        r.baseline_ttft_ms = 100.0
+        r.health_score = 1.0
+        r.quarantined = False
+    # Simulate replica-0 stalling for 600ms mid-prefill
+    router.replicas[0].inflight = 1
+    router.replicas[0].inflight_starts = [time.perf_counter() - 0.60]
+    draws = [router.select_replica()[0].replica_id for _ in range(50)]
+    assert draws.count("replica-0") <= 2
+
+    # 4) Canary single-request probing & all-quarantined graceful fallback
+    router.replicas[0].inflight = 0
+    router.replicas[0].inflight_starts.clear()
+    router.replicas[1].quarantined = True
+    router.replicas[1].health_score = 0.10
+    router.replicas[1].last_dispatch_ts = time.perf_counter() - 2.0  # overdue for canary
+    chosen, is_canary = router.select_replica()
+    assert chosen.replica_id == "replica-1" and is_canary is True
+
+    # If ALL replicas are quarantined, router must still return a valid replica without crashing
+    for r in router.replicas:
+        r.quarantined = True
+        r.health_score = 0.05
+    fallback_rep, fallback_canary = router.select_replica()
+    assert fallback_rep in router.replicas
+    assert fallback_canary is False
+
+
+# ---------------------------------------------------------------------------
+# 3. Live Async SSE Failover, Early Quarantine & Error Isolation Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_live_sse_early_quarantine_and_canary_healing() -> None:
+    r1_state = {"degraded": False, "fail_500": False}
+
+    async def make_handler(name: str, is_r1: bool):
+        async def handle(req: web.Request) -> web.StreamResponse:
+            await req.json()
+            if is_r1 and r1_state["fail_500"]:
+                return web.json_response({"error": "gpu_ecc_error"}, status=500)
+            ttft_s = 0.16 if (is_r1 and r1_state["degraded"]) else 0.015
+            tpot_s = 0.035 if (is_r1 and r1_state["degraded"]) else 0.005
+            await asyncio.sleep(ttft_s)
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(req)
+            for i in range(4):
+                if i > 0:
+                    await asyncio.sleep(tpot_s)
+                await resp.write(f'data: {{"id":"{name}-{i}","choices":[{{"delta":{{"content":"x"}}}}]}}\n\n'.encode())
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+        return handle
+
+    app0 = web.Application()
+    app0.router.add_post("/v1/chat/completions", await make_handler("r0", False))
+    run0, url0 = await _start_ephemeral_app(app0)
+
+    app1 = web.Application()
+    app1.router.add_post("/v1/chat/completions", await make_handler("r1", True))
+    run1, url1 = await _start_ephemeral_app(app1)
+
+    rcfg = sr.RouterConfig(replica_urls=[url0, url1], policy="sentinel", canary_interval_s=0.18, rng_seed=42)
+    rt_run, rt_url = await _start_ephemeral_app(sr.create_app(rcfg))
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async def call_stream() -> tuple[int, str, str]:
+                async with session.post(
+                    f"{rt_url}/v1/chat/completions",
+                    json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
+                ) as resp:
+                    await resp.read()
+                    return (
+                        resp.status,
+                        resp.headers.get("X-Routed-Replica", ""),
+                        resp.headers.get("X-Canary-Probe", "0"),
+                    )
+
+            # Warmup both replicas cleanly
+            for _ in range(14):
+                st, _, _ = await call_stream()
+                assert st == 200
+
+            # Inject gray degradation on replica-1 -> Sentinel quarantines R1 and shifts traffic to R0
+            r1_state["degraded"] = True
+            routed_during_fault = []
+            for _ in range(16):
+                _, rep_id, is_can = await call_stream()
+                if is_can == "0":
+                    routed_during_fault.append(rep_id)
+            # Vast majority of non-canary user requests must avoid degraded replica-1
+            assert routed_during_fault.count("replica-0") >= 12
+
+            # Clear fault and wait canary_interval -> canary probe heals replica-1
+            r1_state["degraded"] = False
+            await asyncio.sleep(0.22)
+            for _ in range(8):
+                await call_stream()
+
+            async with session.get(f"{rt_url}/sentinel/stats") as sresp:
+                stats = await sresp.json()
+            r1_info = stats["replicas"][1]
+            assert r1_info["canary_probes"] >= 1
+            assert r1_info["quarantined"] is False
+            assert all(r["inflight"] == 0 for r in stats["replicas"])
+
+            # Verify /sentinel/history and /sentinel/reset
+            async with session.get(f"{rt_url}/sentinel/history") as hresp:
+                hist = await hresp.json()
+            assert len(hist["records"]) >= 30
+
+            async with session.post(f"{rt_url}/sentinel/reset", json={"policy": "round_robin"}) as rresp:
+                assert (await rresp.json())["policy"] == "round_robin"
+    finally:
+        await rt_run.cleanup()
+        await run0.cleanup()
+        await run1.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_upstream_connection_error_immediate_quarantine() -> None:
+    async def ok_handler(_req: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    app0 = web.Application()
+    app0.router.add_post("/v1/chat/completions", ok_handler)
+    run0, url0 = await _start_ephemeral_app(app0)
+
+    # Replica-1 points to an unreachable closed port -> triggers exception path in handle_chat_completions
+    rcfg = sr.RouterConfig(replica_urls=[url0, "http://127.0.0.1:1"], policy="round_robin", rng_seed=1)
+    rt_run, rt_url = await _start_ephemeral_app(sr.create_app(rcfg))
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # Request 1 -> replica-0 (200 OK)
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r1:
+                assert r1.status == 200
+            # Request 2 -> replica-1 (connection refused -> router marks UPSTREAM_ERROR & quarantines)
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r2:
+                assert r2.status >= 500
+
+            async with session.get(f"{rt_url}/sentinel/stats") as sresp:
+                st = await sresp.json()
+            r1_meta = st["replicas"][1]
+            assert r1_meta["quarantined"] is True
+            assert r1_meta["diagnosed_mode"] == "UPSTREAM_ERROR"
+            assert r1_meta["inflight"] == 0
+    finally:
+        await rt_run.cleanup()
+        await run0.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 4. Auditable 96GB Hardware Trace Evaluator Verification
+# ---------------------------------------------------------------------------
+
+def test_evaluate_metrics_reproduces_published_numbers() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(SRC_DIR / "evaluate_metrics.py"), "--results-dir", str(RES_DIR)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "91.07" in proc.stdout
+    evaluated = json.loads((RES_DIR / "evaluated_ablation_metrics.json").read_text(encoding="utf-8"))
+    assert evaluated["diagnostic_ablation"]["cross_layer_nvml_4class_accuracy_pct"] == 91.07
+    sent_agg = evaluated["dual_replica_calibrated_slo"]["aggregated_3seeds"]["sentinel"]
+    assert sent_agg["phase2_user_slo_pct"]["mean"] >= 90.0
+    assert sent_agg["phase2_non_canary_leak_pct"]["mean"] <= 10.0

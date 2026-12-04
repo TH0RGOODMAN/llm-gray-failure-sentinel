@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install lightweight runtime & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install aiohttp numpy matplotlib pytest pytest-asyncio
+
+      - name: Run unit & async router integration tests
+        run: pytest -v
+
+      - name: Verify post-hoc evaluator on raw 96GB telemetry CSV traces
+        run: python src/evaluate_metrics.py --results-dir ./results
+
+      - name: Run zero-GPU 3-phase failover & auto-healing sandbox
+        run: python src/demo_local.py

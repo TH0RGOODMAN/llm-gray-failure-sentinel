@@ -297,6 +297,7 @@ class SentinelRouter:
             if t0 in rep.inflight_starts:
                 rep.inflight_starts.remove(t0)
             rep.inflight = max(0, rep.inflight - 1)
+            rep.last_dispatch_ts = time.perf_counter()
 
 
 def create_app(cfg: RouterConfig) -> web.Application:
