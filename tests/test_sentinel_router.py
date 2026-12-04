@@ -233,36 +233,70 @@ async def test_live_sse_early_quarantine_and_canary_healing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_upstream_connection_error_immediate_quarantine() -> None:
-    async def ok_handler(_req: web.Request) -> web.Response:
+async def test_upstream_connection_and_http_5xx_quarantine() -> None:
+    r0_mode = {"status": 200}
+    r1_mode = {"status": 500}
+
+    async def r0_handler(_req: web.Request) -> web.Response:
+        if r0_mode["status"] != 200:
+            return web.json_response({"error": "bad_param"}, status=r0_mode["status"])
+        await asyncio.sleep(0.015)
         return web.json_response({"ok": True})
 
+    async def r1_500_handler(_req: web.Request) -> web.Response:
+        # Fast 1ms HTTP 500 failure must NEVER be mistaken for an ultra-fast healthy TTFT!
+        return web.json_response({"error": "gpu_ecc_error"}, status=r1_mode["status"])
+
     app0 = web.Application()
-    app0.router.add_post("/v1/chat/completions", ok_handler)
+    app0.router.add_post("/v1/chat/completions", r0_handler)
     run0, url0 = await _start_ephemeral_app(app0)
 
-    # Replica-1 points to an unreachable closed port -> triggers exception path in handle_chat_completions
-    rcfg = sr.RouterConfig(replica_urls=[url0, "http://127.0.0.1:1"], policy="round_robin", rng_seed=1)
+    app1 = web.Application()
+    app1.router.add_post("/v1/chat/completions", r1_500_handler)
+    run1, url1 = await _start_ephemeral_app(app1)
+
+    # 3 replicas: r0 (healthy), r1 (fast HTTP 500), r2 (unreachable TCP port)
+    rcfg = sr.RouterConfig(replica_urls=[url0, url1, "http://127.0.0.1:1"], policy="round_robin", rng_seed=1)
     rt_run, rt_url = await _start_ephemeral_app(sr.create_app(rcfg))
 
     try:
         async with aiohttp.ClientSession() as session:
+            # Invalid JSON body -> clean HTTP 400
+            async with session.post(f"{rt_url}/v1/chat/completions", data=b"{not-json") as bad_req:
+                assert bad_req.status == 400
+
             # Request 1 -> replica-0 (200 OK)
-            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r1:
-                assert r1.status == 200
-            # Request 2 -> replica-1 (connection refused -> router marks UPSTREAM_ERROR & quarantines)
-            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r2:
-                assert r2.status >= 500
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r_ok:
+                assert r_ok.status == 200
+
+            # Request 2 -> replica-1 (fast HTTP 500 -> must quarantine as UPSTREAM_HTTP_5XX!)
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": True}) as r_500:
+                assert r_500.status == 500
+                assert r_500.headers.get("X-Routed-Replica") == "replica-1"
+
+            # Request 3 -> replica-2 (connection refused -> clean 502 & UPSTREAM_ERROR quarantine)
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r_conn:
+                assert r_conn.status == 502
+
+            # Client-side HTTP 400 on replica-0 must NOT quarantine replica-0
+            r0_mode["status"] = 400
+            async with session.post(f"{rt_url}/v1/chat/completions", json={"messages": [], "stream": False}) as r_400:
+                assert r_400.status == 400
 
             async with session.get(f"{rt_url}/sentinel/stats") as sresp:
                 st = await sresp.json()
-            r1_meta = st["replicas"][1]
+            r0_meta, r1_meta, r2_meta = st["replicas"]
+            assert r0_meta["quarantined"] is False
             assert r1_meta["quarantined"] is True
-            assert r1_meta["diagnosed_mode"] == "UPSTREAM_ERROR"
-            assert r1_meta["inflight"] == 0
+            assert r1_meta["health_score"] == 0.03
+            assert r1_meta["diagnosed_mode"] == "UPSTREAM_HTTP_5XX"
+            assert r2_meta["quarantined"] is True
+            assert r2_meta["diagnosed_mode"] == "UPSTREAM_ERROR"
+            assert all(r["inflight"] == 0 for r in st["replicas"])
     finally:
         await rt_run.cleanup()
         await run0.cleanup()
+        await run1.cleanup()
 
 
 # ---------------------------------------------------------------------------

@@ -197,7 +197,19 @@ class SentinelRouter:
         return web.json_response({"policy": self.cfg.policy, "records": self.history})
 
     async def handle_chat_completions(self, request: web.Request) -> web.StreamResponse:
-        payload = await request.json()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": {"message": "Invalid JSON request payload", "type": "invalid_request_error"}},
+                status=400,
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": {"message": "JSON body must be an object", "type": "invalid_request_error"}},
+                status=400,
+            )
+
         rep, is_canary = self.select_replica()
         t0 = time.perf_counter()
         rep.inflight += 1
@@ -206,7 +218,6 @@ class SentinelRouter:
         rep.last_dispatch_ts = t0
 
         first_tok_t: float | None = None
-        ttft_logged_early = False
         last_tok_t: float | None = None
         itls: list[float] = []
         chunk_count = 0
@@ -219,11 +230,63 @@ class SentinelRouter:
                 headers["Authorization"] = request.headers["Authorization"]
 
             async with self.session.post(up_url, json=payload, headers=headers) as up_resp:
-                if not payload.get("stream", False) or up_resp.status != 200:
+                if up_resp.status != 200:
                     raw = await up_resp.read()
                     t_done = time.perf_counter()
-                    rep.update_from_stream((t_done - t0) * 1000.0, None, None, alpha=self.cfg.ewma_alpha)
-                    return web.Response(body=raw, status=up_resp.status, content_type=up_resp.content_type)
+                    if up_resp.status >= 500:
+                        # Server-side 5xx must immediately quarantine the replica rather than
+                        # mistaking a fast 2ms HTTP 500 failure for an ultra-low TTFT!
+                        rep.health_score = 0.03
+                        rep.quarantined = True
+                        rep.diagnosed_mode = "UPSTREAM_HTTP_5XX"
+                        self.history.append({
+                            "rel_s": round(t0 - self.t_start, 3),
+                            "replica": rep.replica_id,
+                            "is_canary": is_canary,
+                            "ttft_ms": None,
+                            "tpot_ms": None,
+                            "e2e_ms": round((t_done - t0) * 1000.0, 2),
+                            "health_after": rep.health_score,
+                            "mode_after": rep.diagnosed_mode,
+                            "r0_health": self.replicas[0].health_score,
+                            "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
+                        })
+                    return web.Response(
+                        body=raw,
+                        status=up_resp.status,
+                        content_type=up_resp.content_type,
+                        headers={
+                            "X-Routed-Replica": rep.replica_id,
+                            "X-Canary-Probe": "1" if is_canary else "0",
+                        },
+                    )
+
+                if not payload.get("stream", False):
+                    raw = await up_resp.read()
+                    t_done = time.perf_counter()
+                    e2e_ms = (t_done - t0) * 1000.0
+                    rep.update_from_stream(e2e_ms, None, None, alpha=self.cfg.ewma_alpha)
+                    self.history.append({
+                        "rel_s": round(t0 - self.t_start, 3),
+                        "replica": rep.replica_id,
+                        "is_canary": is_canary,
+                        "ttft_ms": round(e2e_ms, 2),
+                        "tpot_ms": None,
+                        "e2e_ms": round(e2e_ms, 2),
+                        "health_after": rep.health_score,
+                        "mode_after": rep.diagnosed_mode,
+                        "r0_health": self.replicas[0].health_score,
+                        "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
+                    })
+                    return web.Response(
+                        body=raw,
+                        status=up_resp.status,
+                        content_type=up_resp.content_type,
+                        headers={
+                            "X-Routed-Replica": rep.replica_id,
+                            "X-Canary-Probe": "1" if is_canary else "0",
+                        },
+                    )
 
                 stream_resp = web.StreamResponse(
                     status=200,
@@ -257,7 +320,6 @@ class SentinelRouter:
                                     rep.ewma_ttft_ms = 0.5 * rep.ewma_ttft_ms + 0.5 * early_ttft
                                     rep.health_score = min(rep.health_score, 0.22)
                                     rep.quarantined = True
-                                    ttft_logged_early = True
                             elif last_tok_t is not None:
                                 itls.append((now - last_tok_t) * 1000.0)
                             last_tok_t = now
@@ -287,8 +349,17 @@ class SentinelRouter:
                     "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                 })
                 return stream_resp
+        except aiohttp.ClientError as exc:
+            rep.health_score = 0.03
+            rep.quarantined = True
+            rep.diagnosed_mode = "UPSTREAM_ERROR"
+            return web.json_response(
+                {"error": {"message": f"Upstream replica unreachable: {exc}", "type": "upstream_error"}},
+                status=502,
+                headers={"X-Routed-Replica": rep.replica_id},
+            )
         except Exception:
-            # Penalize connection/upstream failure immediately
+            # Penalize unexpected connection/upstream failure immediately
             rep.health_score = 0.03
             rep.quarantined = True
             rep.diagnosed_mode = "UPSTREAM_ERROR"
