@@ -316,3 +316,113 @@ def test_evaluate_metrics_reproduces_published_numbers() -> None:
     sent_agg = evaluated["dual_replica_calibrated_slo"]["aggregated_3seeds"]["sentinel"]
     assert sent_agg["phase2_user_slo_pct"]["mean"] >= 90.0
     assert sent_agg["phase2_non_canary_leak_pct"]["mean"] <= 10.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Cross-Layer NVML Hardware Telemetry Closed-Loop Tests (v1.1)
+# ---------------------------------------------------------------------------
+
+def test_cross_layer_nvml_breaks_symmetric_time_slicing_ambiguity() -> None:
+    """
+    Under CUDA time-slicing (~2.1x TTFT & ~2.1x TPOT), latency-only classification always predicts
+    VRAM_BW_DEGRADATION. Fusing NVML power & memory-controller utilization cleanly separates
+    SM_COMPUTE_CONTENTION (power surge / mem starvation) from VRAM_BW_DEGRADATION (mem saturation).
+    """
+    rep = sr.ReplicaHealthState(replica_id="replica-1", url="http://127.0.0.1:8002")
+    # Warmup nominal latency (~92ms TTFT, ~12.4ms TPOT) and nominal NVML (~363W, ~75% mem BW, 2400 MHz)
+    for _ in range(5):
+        rep.ingest_hardware_telemetry(power_w=363.5, mem_bw_util_pct=74.9, gpu_util_pct=92.0, sm_clock_mhz=2400.0, temp_c=64.0)
+        rep.update_from_stream(92.0, 12.4, 16.4)
+    assert rep.hw_telemetry_active is True
+    assert abs(rep.baseline_power_w - 363.5) < 1e-6
+
+    # Case A: Symmetric ~2.1x latency slowdown WITH NVML power surge (508W) & starved mem controller (47.5%)
+    rep.ingest_hardware_telemetry(power_w=508.6, mem_bw_util_pct=47.5, gpu_util_pct=99.0, sm_clock_mhz=2355.0, temp_c=74.0)
+    for _ in range(4):
+        rep.update_from_stream(193.0, 26.0, 33.5)
+    assert rep.diagnosed_mode == "SM_COMPUTE_CONTENTION"
+    assert rep.quarantined is True
+
+    # Recover back to nominal
+    rep.ingest_hardware_telemetry(power_w=362.0, mem_bw_util_pct=74.5, gpu_util_pct=90.0, sm_clock_mhz=2400.0, temp_c=65.0)
+    rep.update_from_stream(92.0, 12.4, 16.2)
+    assert rep.quarantined is False
+
+    # Case B: Same ~2.1x latency slowdown WITH NVML memory-controller saturation (81.0%) at lower power (325W)
+    rep.ingest_hardware_telemetry(power_w=325.4, mem_bw_util_pct=81.0, gpu_util_pct=94.0, sm_clock_mhz=2415.0, temp_c=63.0)
+    for _ in range(4):
+        rep.update_from_stream(195.0, 26.6, 45.9)
+    assert rep.diagnosed_mode == "VRAM_BW_DEGRADATION"
+    assert rep.quarantined is True
+
+
+@pytest.mark.asyncio
+async def test_nvml_sidecar_poller_and_telemetry_webhook_closed_loop() -> None:
+    sidecar_data = {"power_w": 360.0, "mem_bw_util_pct": 74.0, "gpu_util_pct": 90.0, "sm_clock_mhz": 2400.0, "temp_c": 62.0}
+
+    async def handle_tel(_req: web.Request) -> web.Response:
+        return web.json_response(sidecar_data)
+
+    async def handle_chat(req: web.Request) -> web.Response:
+        await req.json()
+        return web.json_response({"choices": [{"message": {"content": "ok"}}]})
+
+    app0 = web.Application()
+    app0.router.add_get("/telemetry", handle_tel)
+    app0.router.add_post("/v1/chat/completions", handle_chat)
+    run0, url0 = await _start_ephemeral_app(app0)
+
+    rcfg = sr.RouterConfig(
+        replica_urls=[url0],
+        policy="sentinel",
+        replica_telemetry_urls=[f"{url0}/telemetry"],
+        nvml_poll_interval_s=0.10,
+    )
+    rt_run, rt_url = await _start_ephemeral_app(sr.create_app(rcfg))
+
+    try:
+        await asyncio.sleep(0.25)
+        async with aiohttp.ClientSession() as session:
+            # Verify background sidecar poller activated hw_telemetry_active
+            async with session.get(f"{rt_url}/sentinel/stats") as s1:
+                st1 = await s1.json()
+            assert st1["replicas"][0]["hw_telemetry_active"] is True
+            assert st1["replicas"][0]["latest_power_w"] == 360.0
+
+            # Verify push webhook updates physical counters & handles invalid replica cleanly
+            async with session.post(
+                f"{rt_url}/sentinel/telemetry",
+                json={"replica_id": "replica-0", "power_w": 512.5, "mem_bw_util_pct": 46.0, "sm_clock_mhz": 1500.0},
+            ) as p_ok:
+                assert p_ok.status == 200
+            async with session.post(f"{rt_url}/sentinel/telemetry", json={"replica_id": "missing"}) as p_404:
+                assert p_404.status == 404
+    finally:
+        await rt_run.cleanup()
+        await run0.cleanup()
+
+
+def test_v1_1_zero_proxy_dual_physical_gpu_artifacts() -> None:
+    """
+    Audits the v1.1 zero-software-proxy dual-physical-GPU (`2x NVIDIA L4 24GB`) failover & auto-healing
+    artifacts (`exp2_physical_isolation_3seeds.json` & `exp2_physical_isolation_traces.csv`).
+    """
+    phys_json = json.loads((RES_DIR / "exp2_physical_isolation_3seeds.json").read_text(encoding="utf-8"))
+    assert phys_json["zero_software_proxy"] is True
+    assert phys_json["nvml_closed_loop_active"] is True
+    assert phys_json["isolation_mechanism"] == "dual_gpu"
+
+    agg = phys_json["aggregated_3seeds"]
+    rr = agg["round_robin"]
+    li = agg["least_inflight"]
+    sent = agg["sentinel"]
+
+    assert sent["phase2_user_slo_pct"]["mean"] > li["phase2_user_slo_pct"]["mean"] > rr["phase2_user_slo_pct"]["mean"]
+    assert sent["phase2_user_slo_pct"]["mean"] >= 85.0
+    assert sent["phase2_non_canary_leak_pct"]["mean"] < 15.0
+    assert sent["phase3_recovered_r1_share_pct"]["mean"] >= 40.0
+
+    csv_lines = (RES_DIR / "exp2_physical_isolation_traces.csv").read_text(encoding="utf-8").strip().splitlines()
+    assert len(csv_lines) == 757  # header + 756 real streaming requests across 3 seeds x 3 policies
+
+

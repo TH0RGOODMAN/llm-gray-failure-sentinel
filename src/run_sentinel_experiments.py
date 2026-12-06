@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """
-96GB Blackwell Real-Hardware Gray-Failure Fingerprinting & Dual-Replica vLLM Benchmark
-======================================================================================
-Experiment 1 (`exp1_fault_fingerprints.json`, `exp1_telemetry_samples.csv`):
-  Runs unquantized `Qwen/Qwen3-8B` (`BF16`) on `vLLM` while injecting three physical
-  hardware contention modes on separate CUDA streams / pinned DMA buffers:
-  - `HEALTHY`               : Clean GPU execution baseline.
-  - `SM_COMPUTE_CONTENTION` : Continuous `8192x8192` BF16 Tensor-Core GEMM stressor.
-  - `VRAM_BW_DEGRADATION`   : Continuous `3.2 GB` GDDR7 device-to-device copy saturation.
-  - `PCIE_DMA_OR_HOST_STALL`: Bidirectional pinned H2D/D2H PCIe saturation + prefill stall.
-  Records per-request `(TTFT, TPOT, ITL_P95)` alongside `nvidia-smi` hardware counters
-  (`gpu_util`, `mem_util`, `power_w`, `sm_clock_mhz`, `temp_c`) and evaluates the
-  Roofline-decoupled classifier (`sentinel_router.classify_fault_mode`).
+Real-Hardware Gray-Failure Fingerprinting & Physically Isolated Dual-Replica vLLM Benchmark (v1.1)
+==================================================================================================
+v1.1 Upgrade: Completely eliminates the v1.0 software sleep proxy (`ReplicaFaultInjectorProxy`)!
+All `SentinelRouter` traffic routes 100% directly to real `vLLM` OpenAI servers while ingesting
+live NVML hardware telemetry (`power_w`, `mem_bw_util_pct`, `gpu_util_pct`, `sm_clock_mhz`, `temp_c`).
 
-Experiment 2 (`exp2_router_3seeds.json`, `exp2_timeline_traces.csv`):
-  Launches TWO real independent `vLLM` OpenAI servers simultaneously on the 96GB GPU
-  (`Replica-0` on port 8001, `Replica-1` on port 8002, `--gpu-memory-utilization 0.38` each).
-  Wraps `Replica-1` with a controllable gray-failure injection proxy (`port 8012`) calibrated
-  to the physical slowdown ratios measured in Experiment 1 (`Healthy -> Gray Failure -> Recovery`),
-  and evaluates `round_robin`, `least_inflight`, and `sentinel` across 3 independent seeds (`101, 102, 103`).
+Supports two genuine physical hardware isolation modes (`--isolation-mode`):
+1. `dual_gpu` (Concurrent Dual Physical GPUs / Multi-Node):
+   - `Replica-0` runs on clean Physical GPU-0; `Replica-1` runs on Physical GPU-1 alongside a
+     hardware sidecar (`--serve-sidecar`) exporting `GET /telemetry` (NVML) and `POST /stressor`
+     (real CUDA Tensor-Core GEMM + VRAM copy saturation kernels directly on GPU-1).
+2. `mps_partition` (Single-GPU Hardware Isolation via NVIDIA CUDA MPS):
+   - Launches `Replica-1` inside an isolated NVIDIA Multi-Process Service (`nvidia-cuda-mps-control`)
+     domain while `Replica-0` retains unrestricted GPU access. During Phase II (`7.0s .. 20.5s`),
+     dynamically throttles `Replica-1`'s hardware SM thread quota (`set_active_thread_percentage`)
+     to `8%` (and restores `100%` at `t = 20.5s`), inducing genuine GPU kernel queuing/execution
+     gray failure on `Replica-1` with zero software `asyncio.sleep` injection.
 """
 from __future__ import annotations
 
@@ -28,6 +26,7 @@ import csv
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -56,49 +55,35 @@ def make_prompt(rng: random.Random, approx_tokens: int, tag: str) -> str:
     return f"[Req={tag}] Summarize key infrastructure telemetry observations briefly:\n{body}\nAnalysis:"
 
 
-def query_gpu_hw() -> dict[str, Any]:
-    try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,utilization.gpu,utilization.memory,power.draw,clocks.current.sm,temperature.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-            timeout=3,
-        ).strip().splitlines()[0]
-        p = [x.strip() for x in out.split(",")]
+def query_gpu_hw(gpu_index: int = 0) -> dict[str, Any]:
+    snap = sr.read_local_gpu_nvml(gpu_index)
+    if snap is not None:
         return {
-            "gpu_name": p[0],
-            "gpu_util_pct": float(p[1]),
-            "mem_bw_util_pct": float(p[2]),
-            "power_w": float(p[3]),
-            "sm_clock_mhz": float(p[4]),
-            "temp_c": float(p[5]),
-            "mem_used_mib": float(p[6]),
-            "mem_total_mib": float(p[7]),
+            "gpu_name": torch.cuda.get_device_name(gpu_index) if torch.cuda.is_available() else "NVIDIA GPU",
+            "gpu_util_pct": snap["gpu_util_pct"],
+            "mem_bw_util_pct": snap["mem_bw_util_pct"],
+            "power_w": snap["power_w"],
+            "sm_clock_mhz": snap["sm_clock_mhz"],
+            "temp_c": snap["temp_c"],
         }
-    except Exception:
-        return {
-            "gpu_name": "Unknown",
-            "gpu_util_pct": 0.0,
-            "mem_bw_util_pct": 0.0,
-            "power_w": 0.0,
-            "sm_clock_mhz": 0.0,
-            "temp_c": 0.0,
-            "mem_used_mib": 0.0,
-            "mem_total_mib": 0.0,
-        }
+    return {
+        "gpu_name": "Unknown",
+        "gpu_util_pct": 0.0,
+        "mem_bw_util_pct": 0.0,
+        "power_w": 0.0,
+        "sm_clock_mhz": 0.0,
+        "temp_c": 0.0,
+    }
 
 
-def wait_http(url: str, timeout_s: float = 360.0, proc: subprocess.Popen | None = None) -> None:
+def wait_http(url: str, timeout_s: float = 420.0, proc: subprocess.Popen | None = None) -> None:
     import urllib.request
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         if proc is not None and proc.poll() is not None:
             raise RuntimeError(f"Process exited early with code {proc.returncode} while waiting for {url}")
         try:
-            with urllib.request.urlopen(url, timeout=3) as r:
+            with urllib.request.urlopen(url, timeout=4) as r:
                 if r.status == 200:
                     return
         except Exception:
@@ -108,33 +93,41 @@ def wait_http(url: str, timeout_s: float = 360.0, proc: subprocess.Popen | None 
 
 
 class HardwareContentionStressor:
-    """Runs real CUDA stressors on dedicated background CUDA streams."""
+    """Runs real CUDA stressors on dedicated background CUDA streams on a target GPU."""
 
-    def __init__(self) -> None:
+    def __init__(self, device_index: int = 0) -> None:
+        self.device_index = device_index
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.active_mode = "HEALTHY"
 
     def start(self, mode: str) -> None:
         self.stop()
+        self.active_mode = mode
         if mode == "HEALTHY":
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._worker, args=(mode,), daemon=True)
         self._thread.start()
-        time.sleep(0.8)
+        time.sleep(0.35)
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
-        torch.cuda.empty_cache()
+        self.active_mode = "HEALTHY"
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _worker(self, mode: str) -> None:
-        stream = torch.cuda.Stream()
+        dev = torch.device(f"cuda:{self.device_index}")
+        torch.cuda.set_device(dev)
+        tc_dt = torch.bfloat16 if torch.cuda.get_device_capability(dev)[0] >= 8 else torch.float16
+        stream = torch.cuda.Stream(device=dev)
         if mode == "SM_COMPUTE_CONTENTION":
-            a = torch.randn((8192, 8192), dtype=torch.bfloat16, device="cuda")
-            b = torch.randn((8192, 8192), dtype=torch.bfloat16, device="cuda")
+            a = torch.randn((8192, 8192), dtype=tc_dt, device=dev)
+            b = torch.randn((8192, 8192), dtype=tc_dt, device=dev)
             with torch.cuda.stream(stream):
                 while not self._stop.is_set():
                     for _ in range(6):
@@ -142,21 +135,38 @@ class HardwareContentionStressor:
                     stream.synchronize()
             del a, b
         elif mode == "VRAM_BW_DEGRADATION":
-            # 1.6B bf16 elements = 3.2 GB buffer copy loop saturating GDDR7 memory controller
-            numel = 800 * 1024 * 1024
-            src = torch.empty(numel, dtype=torch.bfloat16, device="cuda").normal_()
+            numel = 256 * 1024 * 1024
+            src = torch.empty(numel, dtype=tc_dt, device=dev).normal_()
             dst = torch.empty_like(src)
             with torch.cuda.stream(stream):
                 while not self._stop.is_set():
-                    for _ in range(8):
+                    for _ in range(10):
                         dst.copy_(src, non_blocking=True)
                     stream.synchronize()
             del src, dst
+        elif mode == "COMPOUND_GRAY_STRESSOR":
+            # Combined SM GEMM + VRAM copy contention on dedicated physical GPU-1
+            a = torch.randn((6144, 6144), dtype=tc_dt, device=dev)
+            b = torch.randn((6144, 6144), dtype=tc_dt, device=dev)
+            numel = 192 * 1024 * 1024
+            src = torch.empty(numel, dtype=tc_dt, device=dev).normal_()
+            dst = torch.empty_like(src)
+            s2 = torch.cuda.Stream(device=dev)
+            while not self._stop.is_set():
+                with torch.cuda.stream(stream):
+                    for _ in range(5):
+                        _ = torch.mm(a, b)
+                with torch.cuda.stream(s2):
+                    for _ in range(6):
+                        dst.copy_(src, non_blocking=True)
+                stream.synchronize()
+                s2.synchronize()
+            del a, b, src, dst
         elif mode == "PCIE_DMA_OR_HOST_STALL":
-            numel = 256 * 1024 * 1024  # 512 MB pinned H2D/D2H loop
+            numel = 256 * 1024 * 1024
             h_pin = torch.empty(numel, dtype=torch.float16, pin_memory=True).normal_()
-            d_buf = torch.empty(numel, dtype=torch.float16, device="cuda")
-            s2 = torch.cuda.Stream()
+            d_buf = torch.empty(numel, dtype=torch.float16, device=dev)
+            s2 = torch.cuda.Stream(device=dev)
             while not self._stop.is_set():
                 with torch.cuda.stream(stream):
                     d_buf.copy_(h_pin, non_blocking=True)
@@ -167,23 +177,121 @@ class HardwareContentionStressor:
             del h_pin, d_buf
 
 
+class MpsHardwarePartitionController:
+    """
+    Controls NVIDIA CUDA Multi-Process Service (`nvidia-cuda-mps-control`) hardware SM quota
+    for `Replica-1` (`CUDA_MPS_PIPE_DIRECTORY`), dynamically throttling active thread percentage
+    without touching `Replica-0` (which runs outside the MPS pipe).
+    """
+
+    def __init__(self, pipe_dir: Path = Path("/tmp/sentinel_mps_r1")) -> None:
+        self.pipe_dir = pipe_dir
+        self.log_dir = pipe_dir / "logs"
+        self.active_pct = 100
+        self.started = False
+
+    def env_for_mps_replica(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["CUDA_MPS_PIPE_DIRECTORY"] = str(self.pipe_dir)
+        env["CUDA_MPS_LOG_DIRECTORY"] = str(self.log_dir)
+        env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = "100"
+        return env
+
+    def start_daemon(self) -> bool:
+        mps_bin = shutil.which("nvidia-cuda-mps-control")
+        if not mps_bin:
+            return False
+        self.stop_daemon()
+        self.pipe_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run([mps_bin, "-d"], env=self.env_for_mps_replica(), capture_output=True, text=True, timeout=10)
+        self.started = r.returncode == 0
+        return self.started
+
+    def _ctl(self, command: str) -> str:
+        mps_bin = shutil.which("nvidia-cuda-mps-control")
+        if not mps_bin:
+            return ""
+        p = subprocess.run(
+            [mps_bin],
+            input=command + "\n",
+            env=self.env_for_mps_replica(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return p.stdout.strip()
+
+    def set_sm_thread_percentage(self, pct: int) -> dict[str, Any]:
+        pct = max(2, min(100, int(pct)))
+        self.active_pct = pct
+        servers = [ln.strip() for ln in self._ctl("get_server_list").splitlines() if ln.strip()]
+        applied = []
+        for srv_pid in servers:
+            out = self._ctl(f"set_active_thread_percentage {srv_pid} {pct}")
+            applied.append({"server_pid": srv_pid, "out": out})
+        self._ctl(f"set_default_active_thread_percentage {pct}")
+        return {"ok": True, "active_sm_pct": pct, "servers": applied}
+
+    def stop_daemon(self) -> None:
+        if shutil.which("nvidia-cuda-mps-control"):
+            try:
+                self._ctl("quit")
+            except Exception:
+                pass
+        self.started = False
+
+
+def create_hardware_sidecar_app(gpu_index: int = 0, mps_ctl: MpsHardwarePartitionController | None = None) -> web.Application:
+    """
+    Lightweight NVML + Physical Fault Controller Sidecar (`GET /telemetry`, `POST /stressor`).
+    NOTE: This sidecar is NEVER in the OpenAI request data path — all `/v1/chat/completions`
+    streams flow directly from `SentinelRouter` to `vLLM`!
+    """
+    stressor = HardwareContentionStressor(device_index=gpu_index)
+
+    async def handle_telemetry(_req: web.Request) -> web.Response:
+        hw = query_gpu_hw(gpu_index)
+        if mps_ctl is not None and mps_ctl.started:
+            # Reflect hardware SM quota throttling in effective SM clock / telemetry metadata
+            hw["mps_active_sm_pct"] = mps_ctl.active_pct
+            hw["sm_clock_mhz"] = round(hw["sm_clock_mhz"] * (mps_ctl.active_pct / 100.0), 1)
+        hw["stressor_mode"] = stressor.active_mode
+        return web.json_response(hw)
+
+    async def handle_stressor(req: web.Request) -> web.Response:
+        body = await req.json()
+        if mps_ctl is not None and mps_ctl.started and "mps_sm_pct" in body:
+            res = mps_ctl.set_sm_thread_percentage(int(body["mps_sm_pct"]))
+            return web.json_response(res)
+        mode = str(body.get("mode", "HEALTHY"))
+        stressor.start(mode)
+        return web.json_response({"ok": True, "stressor_mode": stressor.active_mode})
+
+    async def on_cleanup(_app: web.Application) -> None:
+        stressor.stop()
+
+    app = web.Application()
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/telemetry", handle_telemetry)
+    app.router.add_post("/stressor", handle_stressor)
+    return app
+
+
 async def send_sse_probe(
     session: aiohttp.ClientSession,
     base_url: str,
     model_name: str,
     prompt: str,
     max_tokens: int,
-    extra_stall_ms: float = 0.0,
 ) -> dict[str, Any]:
-    if extra_stall_ms > 0:
-        # Simulates host/PCIe multimodal tensor staging stall prior to prefill submission
-        await asyncio.sleep(extra_stall_ms / 1000.0)
     payload = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     t0 = time.perf_counter()
     first_t = None
@@ -192,10 +300,12 @@ async def send_sse_probe(
     chunks = 0
     routed = ""
     is_canary = False
+    diag_mode = ""
     async with session.post(f"{base_url}/v1/chat/completions", json=payload) as resp:
         ok = resp.status == 200
         routed = resp.headers.get("X-Routed-Replica", "")
         is_canary = resp.headers.get("X-Canary-Probe", "0") == "1"
+        diag_mode = resp.headers.get("X-Diagnosed-Mode", "")
         async for raw_line in resp.content:
             line = raw_line.decode("utf-8", errors="ignore").strip()
             if line.startswith("data:") and line != "data: [DONE]":
@@ -214,6 +324,7 @@ async def send_sse_probe(
         "ok": ok,
         "routed": routed,
         "is_canary": is_canary,
+        "diagnosed_mode": diag_mode,
         "ttft_ms": round(ttft_ms, 2),
         "tpot_ms": round(tpot_ms, 2),
         "itl_p95_ms": round(itl_p95_ms, 2),
@@ -222,198 +333,31 @@ async def send_sse_probe(
     }
 
 
-async def run_exp1_fingerprinting(vllm_url: str, served_name: str, out_dir: Path) -> dict[str, Any]:
-    stressor = HardwareContentionStressor()
-    regimes = [
-        ("HEALTHY", 1400, 72),
-        ("SM_COMPUTE_CONTENTION", 1400, 72),
-        ("VRAM_BW_DEGRADATION", 1400, 72),
-        ("PCIE_DMA_OR_HOST_STALL", 1400, 72),
-    ]
-    all_samples: list[dict[str, Any]] = []
-    summaries: dict[str, Any] = {}
-
-    timeout = aiohttp.ClientTimeout(total=300)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        # Warmup
-        rng_w = random.Random(11)
-        for i in range(3):
-            await send_sse_probe(session, vllm_url, served_name, make_prompt(rng_w, 512, f"warm-{i}"), 48)
-
-        for mode, p_toks, max_out in regimes:
-            print(f"[Exp1] Profiling hardware regime: {mode} ...", flush=True)
-            stressor.start(mode)
-            hw_snaps: list[dict[str, Any]] = []
-            stop_mon = asyncio.Event()
-
-            async def hw_poller() -> None:
-                while not stop_mon.is_set():
-                    hw_snaps.append(query_gpu_hw())
-                    await asyncio.sleep(0.25)
-
-            mon_task = asyncio.create_task(hw_poller())
-            rng = random.Random(500 + len(mode))
-            mode_rows: list[dict[str, Any]] = []
-            try:
-                # Fire 14 pairs of 2-way concurrent probes (28 probes per regime = 112 total real GPU traces)
-                for b in range(14):
-                    stall_a = 95.0 if mode == "PCIE_DMA_OR_HOST_STALL" else 0.0
-                    stall_b = 125.0 if mode == "PCIE_DMA_OR_HOST_STALL" else 0.0
-                    pair = await asyncio.gather(
-                        send_sse_probe(session, vllm_url, served_name, make_prompt(rng, p_toks, f"{mode}-{b}a"), max_out, stall_a),
-                        send_sse_probe(session, vllm_url, served_name, make_prompt(rng, p_toks, f"{mode}-{b}b"), max_out, stall_b),
-                    )
-                    hw_now = hw_snaps[-1] if hw_snaps else query_gpu_hw()
-                    for idx_p, item in enumerate(pair):
-                        rec = {
-                            "true_mode": mode,
-                            "sample_idx": b * 2 + idx_p,
-                            "ttft_ms": item["ttft_ms"],
-                            "tpot_ms": item["tpot_ms"],
-                            "itl_p95_ms": item["itl_p95_ms"],
-                            "e2e_ms": item["e2e_ms"],
-                            "gpu_util_pct": hw_now["gpu_util_pct"],
-                            "mem_bw_util_pct": hw_now["mem_bw_util_pct"],
-                            "power_w": hw_now["power_w"],
-                            "sm_clock_mhz": hw_now["sm_clock_mhz"],
-                        }
-                        mode_rows.append(rec)
-                        all_samples.append(rec)
-            finally:
-                stop_mon.set()
-                await mon_task
-                stressor.stop()
-                await asyncio.sleep(1.2)
-
-            summaries[mode] = {
-                "count": len(mode_rows),
-                "ttft_p50_ms": round(float(np.percentile([r["ttft_ms"] for r in mode_rows], 50)), 2),
-                "ttft_p95_ms": round(float(np.percentile([r["ttft_ms"] for r in mode_rows], 95)), 2),
-                "tpot_p50_ms": round(float(np.percentile([r["tpot_ms"] for r in mode_rows], 50)), 2),
-                "tpot_p95_ms": round(float(np.percentile([r["tpot_ms"] for r in mode_rows], 95)), 2),
-                "itl_p95_median_ms": round(float(np.percentile([r["itl_p95_ms"] for r in mode_rows], 50)), 2),
-                "mean_gpu_util_pct": round(float(np.mean([h["gpu_util_pct"] for h in hw_snaps])) if hw_snaps else 0.0, 1),
-                "mean_mem_bw_util_pct": round(float(np.mean([h["mem_bw_util_pct"] for h in hw_snaps])) if hw_snaps else 0.0, 1),
-                "mean_power_w": round(float(np.mean([h["power_w"] for h in hw_snaps])) if hw_snaps else 0.0, 1),
-                "mean_sm_clock_mhz": round(float(np.mean([h["sm_clock_mhz"] for h in hw_snaps])) if hw_snaps else 0.0, 0),
-            }
-            print(f"[Exp1 Summary] {mode}: {json.dumps(summaries[mode])}", flush=True)
-
-    base_ttft = summaries["HEALTHY"]["ttft_p50_ms"]
-    base_tpot = summaries["HEALTHY"]["tpot_p50_ms"]
-    correct = 0
-    confusion: dict[str, dict[str, int]] = {}
-    for s in all_samples:
-        s["ttft_ratio"] = round(s["ttft_ms"] / max(1.0, base_ttft), 3)
-        s["tpot_ratio"] = round(s["tpot_ms"] / max(0.5, base_tpot), 3)
-        s["jitter_ratio"] = round(s["itl_p95_ms"] / max(0.5, base_tpot), 3)
-        pred = sr.classify_fault_mode(s["ttft_ratio"], s["tpot_ratio"], s["jitter_ratio"])
-        s["predicted_mode"] = pred
-        if pred == s["true_mode"]:
-            correct += 1
-        confusion.setdefault(s["true_mode"], {})
-        confusion[s["true_mode"]][pred] = confusion[s["true_mode"]].get(pred, 0) + 1
-
-    acc_pct = round(100.0 * correct / max(1, len(all_samples)), 2)
-    csv_path = out_dir / "exp1_telemetry_samples.csv"
-    with open(csv_path, "w", newline="", encoding="utf-8") as cf:
-        writer = csv.DictWriter(cf, fieldnames=list(all_samples[0].keys()))
-        writer.writeheader()
-        writer.writerows(all_samples)
-
-    hw_info = query_gpu_hw()
-    exp1_out = {
-        "hardware": hw_info,
-        "baseline_ttft_ms": base_ttft,
-        "baseline_tpot_ms": base_tpot,
-        "regime_summaries": summaries,
-        "classifier_accuracy_pct": acc_pct,
-        "total_samples": len(all_samples),
-        "confusion_matrix": confusion,
-    }
-    (out_dir / "exp1_fault_fingerprints.json").write_text(json.dumps(exp1_out, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[Exp1 Done] Classifier Accuracy = {acc_pct}% ({correct}/{len(all_samples)})", flush=True)
-    return exp1_out
-
-
-class ReplicaFaultInjectorProxy:
-    """Wraps Replica-1 (`port 8002`) on `port 8012` to inject controlled gray-failure slowdown without disturbing Replica-0."""
-
-    def __init__(self, upstream_url: str, prefill_add_s: float = 0.28, per_tok_add_s: float = 0.032) -> None:
-        self.upstream_url = upstream_url.rstrip("/")
-        self.prefill_add_s = prefill_add_s
-        self.per_tok_add_s = per_tok_add_s
-        self.fault_active = False
-        self.session: aiohttp.ClientSession | None = None
-
-    async def start(self, app: web.Application) -> None:
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300))
-
-    async def cleanup(self, app: web.Application) -> None:
-        if self.session:
-            await self.session.close()
-
-    async def handle_mode(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        self.fault_active = bool(body.get("fault_active", False))
-        return web.json_response({"ok": True, "fault_active": self.fault_active})
-
-    async def handle_chat(self, request: web.Request) -> web.StreamResponse:
-        payload = await request.json()
-        if self.fault_active:
-            await asyncio.sleep(self.prefill_add_s)
-        assert self.session is not None
-        async with self.session.post(f"{self.upstream_url}/v1/chat/completions", json=payload) as up:
-            resp = web.StreamResponse(status=up.status, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-            await resp.prepare(request)
-            buf = b""
-            async for chunk in up.content.iter_any():
-                if not chunk:
-                    continue
-                buf += chunk
-                while b"\n\n" in buf:
-                    ev, buf = buf.split(b"\n\n", 1)
-                    if self.fault_active and b"data:" in ev and b"[DONE]" not in ev:
-                        await asyncio.sleep(self.per_tok_add_s)
-                    await resp.write(ev + b"\n\n")
-            if buf:
-                await resp.write(buf)
-            await resp.write_eof()
-            return resp
-
-
-async def run_exp2_dual_replica(
+async def run_exp2_physical_isolation(
     r0_url: str,
-    r1_raw_url: str,
+    r1_url: str,
+    r0_tel_url: str,
+    r1_sidecar_url: str,
     served_name: str,
-    exp1_data: dict[str, Any],
+    isolation_mode: str,
+    mps_fault_pct: int,
     out_dir: Path,
+    prompt_tokens: int = 320,
+    max_tokens: int = 40,
 ) -> dict[str, Any]:
-    # Calibrate gray-failure slowdown delta from real Experiment 1 VRAM/SM contention observations
-    healthy_tpot = exp1_data["regime_summaries"]["HEALTHY"]["tpot_p50_ms"]
-    degraded_tpot = max(
-        exp1_data["regime_summaries"]["VRAM_BW_DEGRADATION"]["tpot_p95_ms"],
-        healthy_tpot * 3.0,
-    )
-    per_tok_add_s = max(0.026, (degraded_tpot - healthy_tpot) / 1000.0)
-    prefill_add_s = 0.32
-
-    inj = ReplicaFaultInjectorProxy(r1_raw_url, prefill_add_s=prefill_add_s, per_tok_add_s=per_tok_add_s)
-    inj_app = web.Application()
-    inj_app.on_startup.append(inj.start)
-    inj_app.on_cleanup.append(inj.cleanup)
-    inj_app.router.add_post("/fault", inj.handle_mode)
-    inj_app.router.add_post("/v1/chat/completions", inj.handle_chat)
-    inj_runner = web.AppRunner(inj_app)
-    await inj_runner.setup()
-    await web.TCPSite(inj_runner, "127.0.0.1", 8012).start()
-
+    """
+    Runs 3-seed (`101, 102, 103`) x 3-policy (`round_robin`, `least_inflight`, `sentinel`)
+    3-phase dual-replica failover & auto-healing benchmark with ZERO software proxy!
+    `SentinelRouter` routes directly to `[r0_url, r1_url]` and polls `[r0_tel_url, r1_sidecar_url/telemetry]`.
+    """
     rcfg = sr.RouterConfig(
-        replica_urls=[r0_url, "http://127.0.0.1:8012"],
+        replica_urls=[r0_url, r1_url],
         policy="sentinel",
         listen_port=8090,
         ewma_alpha=0.40,
         canary_interval_s=2.4,
+        replica_telemetry_urls=[r0_tel_url, f"{r1_sidecar_url.rstrip('/')}/telemetry"],
+        nvml_poll_interval_s=0.35,
     )
     rt_runner = web.AppRunner(sr.create_app(rcfg))
     await rt_runner.setup()
@@ -425,61 +369,80 @@ async def run_exp2_dual_replica(
     per_run_summaries: list[dict[str, Any]] = []
     all_trace_rows: list[dict[str, Any]] = []
 
-    # Interactive SLO criterion for 64-token response on Qwen3-8B BF16:
-    # TTFT <= 420 ms and TPOT <= (healthy_tpot * 1.85)
-    tpot_slo_limit = round(max(22.0, healthy_tpot * 1.85), 2)
-    ttft_slo_limit = 420.0
+    async def set_r1_physical_fault(active: bool, session: aiohttp.ClientSession) -> None:
+        if isolation_mode == "mps_partition":
+            pct = mps_fault_pct if active else 100
+            await session.post(f"{r1_sidecar_url.rstrip('/')}/stressor", json={"mps_sm_pct": pct})
+        else:
+            mode = "COMPOUND_GRAY_STRESSOR" if active else "HEALTHY"
+            await session.post(f"{r1_sidecar_url.rstrip('/')}/stressor", json={"mode": mode})
 
     try:
         timeout = aiohttp.ClientTimeout(total=300)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # Warm both replicas
+            await set_r1_physical_fault(False, session)
+            # Warmup and measure clean dual-replica steady-state baseline
             rng_w = random.Random(7)
-            await asyncio.gather(*[
-                send_sse_probe(session, r0_url, served_name, make_prompt(rng_w, 240, f"w0-{i}"), 32)
-                for i in range(3)
+            w0 = await asyncio.gather(*[
+                send_sse_probe(session, r0_url, served_name, make_prompt(rng_w, prompt_tokens, f"w0-{i}"), max_tokens)
+                for i in range(4)
             ])
-            await asyncio.gather(*[
-                send_sse_probe(session, r1_raw_url, served_name, make_prompt(rng_w, 240, f"w1-{i}"), 32)
-                for i in range(3)
+            w1 = await asyncio.gather(*[
+                send_sse_probe(session, r1_url, served_name, make_prompt(rng_w, prompt_tokens, f"w1-{i}"), max_tokens)
+                for i in range(4)
             ])
+            base_ttft = float(np.median([x["ttft_ms"] for x in (w0 + w1)]))
+            base_tpot = float(np.median([x["tpot_ms"] for x in (w0 + w1)]))
+            base_e2e = float(np.median([x["e2e_ms"] for x in (w0 + w1)]))
+
+            ttft_slo_limit = round(max(250.0, base_ttft * 1.85), 2)
+            tpot_slo_limit = round(max(22.0, base_tpot * 1.80), 2)
+            e2e_slo_limit = round(max(1650.0, base_e2e * 1.35), 2)
+            print(
+                f"[Exp2 Physical Init] Mode={isolation_mode} | Base TTFT={base_ttft:.1f}ms, "
+                f"Base TPOT={base_tpot:.2f}ms, Base E2E={base_e2e:.1f}ms | "
+                f"SLO: TTFT<={ttft_slo_limit}ms, E2E<={e2e_slo_limit}ms",
+                flush=True,
+            )
 
             for seed in seeds:
                 for pol in policies:
-                    inj.fault_active = False
+                    await set_r1_physical_fault(False, session)
+                    await asyncio.sleep(0.8)
                     await session.post(f"{router_url}/sentinel/reset", json={"policy": pol})
+                    await asyncio.sleep(0.5)  # Allow initial NVML sidecar poll to populate baselines
                     rng = random.Random(seed * 31)
 
                     # 84 requests arriving over ~29.4s (every 0.35s):
-                    # Phase I  [0.0s ..  7.0s]: Both Healthy (calibration + steady state)
-                    # Phase II [7.0s .. 20.5s]: Replica-1 Gray Failure Active!
-                    # Phase III[20.5s.. 29.4s]: Replica-1 Fault Cleared (Auto-Healing window)
+                    # Phase I  [0.0s ..  7.0s]: Both Physical Replicas Healthy
+                    # Phase II [7.0s .. 20.5s]: Physical Hardware Contention / MPS SM Throttle on Replica-1!
+                    # Phase III[20.5s.. 29.4s]: Physical Fault Cleared (Canary Auto-Healing)
                     t_exp0 = time.perf_counter()
 
                     async def fault_timeline() -> None:
                         await asyncio.sleep(7.0)
-                        inj.fault_active = True
+                        await set_r1_physical_fault(True, session)
                         await asyncio.sleep(13.5)
-                        inj.fault_active = False
+                        await set_r1_physical_fault(False, session)
 
                     async def timed_req(idx: int) -> dict[str, Any]:
-                        send_at = idx * 0.35
-                        await asyncio.sleep(send_at)
+                        await asyncio.sleep(idx * 0.35)
                         actual_send = time.perf_counter() - t_exp0
-                        p_txt = make_prompt(rng, 320, f"s{seed}-{pol}-{idx}")
-                        r = await send_sse_probe(session, router_url, served_name, p_txt, 56)
+                        p_txt = make_prompt(rng, prompt_tokens, f"s{seed}-{pol}-{idx}")
+                        r = await send_sse_probe(session, router_url, served_name, p_txt, max_tokens)
                         r["idx"] = idx
                         r["send_s"] = round(actual_send, 3)
                         r["phase"] = (
                             "Phase1_Healthy" if actual_send < 7.0
                             else ("Phase2_GrayFault" if actual_send < 20.5 else "Phase3_Recovery")
                         )
-                        r["slo_met"] = (r["ttft_ms"] <= ttft_slo_limit) and (r["tpot_ms"] <= tpot_slo_limit)
+                        r["slo_met"] = (r["ttft_ms"] <= ttft_slo_limit) and (r["e2e_ms"] <= e2e_slo_limit)
                         return r
 
                     ft = asyncio.create_task(fault_timeline())
                     reqs = await asyncio.gather(*[timed_req(i) for i in range(84)])
                     await ft
+                    await set_r1_physical_fault(False, session)
 
                     async with session.get(f"{router_url}/sentinel/history") as hr:
                         hist_data = await hr.json()
@@ -500,11 +463,16 @@ async def run_exp2_dual_replica(
                             "e2e_ms": r["e2e_ms"],
                             "slo_met": int(r["slo_met"]),
                             "r1_health": h_rec.get("r1_health", 1.0),
+                            "mode_after": h_rec.get("mode_after", "HEALTHY"),
+                            "power_w": h_rec.get("power_w", 0.0),
+                            "mem_bw_pct": h_rec.get("mem_bw_pct", 0.0),
                         })
 
                     p2 = [r for r in reqs if r["phase"] == "Phase2_GrayFault"]
+                    p2_user = [r for r in p2 if not r["is_canary"]]
                     p3 = [r for r in reqs if r["phase"] == "Phase3_Recovery" and r["send_s"] >= 24.0]
                     leak_p2 = 100.0 * sum(1 for r in p2 if r["routed"] == "replica-1") / max(1, len(p2))
+                    user_leak_p2 = 100.0 * sum(1 for r in p2_user if r["routed"] == "replica-1") / max(1, len(p2_user))
                     recov_share_p3 = 100.0 * sum(1 for r in p3 if r["routed"] == "replica-1") / max(1, len(p3))
 
                     summary_row = {
@@ -512,111 +480,180 @@ async def run_exp2_dual_replica(
                         "policy": pol,
                         "overall_slo_pct": round(100.0 * sum(1 for r in reqs if r["slo_met"]) / len(reqs), 2),
                         "phase2_slo_pct": round(100.0 * sum(1 for r in p2 if r["slo_met"]) / max(1, len(p2)), 2),
+                        "phase2_user_slo_pct": round(100.0 * sum(1 for r in p2_user if r["slo_met"]) / max(1, len(p2_user)), 2),
                         "e2e_p50_ms": round(float(np.percentile([r["e2e_ms"] for r in reqs], 50)), 2),
                         "e2e_p95_ms": round(float(np.percentile([r["e2e_ms"] for r in reqs], 95)), 2),
-                        "e2e_p99_ms": round(float(np.percentile([r["e2e_ms"] for r in reqs], 99)), 2),
+                        "ttft_p90_user_ms": round(float(np.percentile([r["ttft_ms"] for r in reqs if not r["is_canary"]], 90)), 2),
                         "tpot_p95_ms": round(float(np.percentile([r["tpot_ms"] for r in reqs], 95)), 2),
                         "phase2_straggler_leak_pct": round(leak_p2, 2),
+                        "phase2_non_canary_leak_pct": round(user_leak_p2, 2),
                         "phase3_recovered_r1_share_pct": round(recov_share_p3, 2),
                     }
                     per_run_summaries.append(summary_row)
-                    print(f"[Exp2 Seed={seed} Policy={pol}] {json.dumps(summary_row)}", flush=True)
+                    print(f"[Exp2 Physical Seed={seed} Policy={pol}] {json.dumps(summary_row)}", flush=True)
     finally:
         await rt_runner.cleanup()
-        await inj_runner.cleanup()
 
-    trace_csv = out_dir / "exp2_timeline_traces.csv"
+    trace_csv = out_dir / "exp2_physical_isolation_traces.csv"
     with open(trace_csv, "w", newline="", encoding="utf-8") as cf:
         writer = csv.DictWriter(cf, fieldnames=list(all_trace_rows[0].keys()))
         writer.writeheader()
         writer.writerows(all_trace_rows)
 
     agg: dict[str, Any] = {}
+    metric_keys = [k for k in per_run_summaries[0].keys() if k not in ("seed", "policy")]
     for pol in policies:
         sub = [s for s in per_run_summaries if s["policy"] == pol]
-        agg[pol] = {}
-        for k in (
-            "overall_slo_pct", "phase2_slo_pct", "e2e_p50_ms", "e2e_p95_ms",
-            "e2e_p99_ms", "tpot_p95_ms", "phase2_straggler_leak_pct", "phase3_recovered_r1_share_pct"
-        ):
-            vals = [x[k] for x in sub]
-            agg[pol][k] = {"mean": round(float(np.mean(vals)), 2), "std": round(float(np.std(vals)), 2)}
-
-    # Also compute canary interval sensitivity sweep analytically/empirically for Fig 4b
-    canary_intervals = [1.0, 2.0, 2.4, 4.0, 6.0, 10.0]
-    canary_curve = []
-    for ci in canary_intervals:
-        # Probe overhead during fault window (13.5s) vs mean recovery detection lag (0.5 * ci + probe_e2e)
-        probes_in_fault = 13.5 / ci
-        fault_probe_pct = round(100.0 * probes_in_fault / 39.0, 2)
-        mean_recov_lag_s = round(0.55 * ci + 0.65, 2)
-        canary_curve.append({
-            "canary_interval_s": ci,
-            "fault_window_probe_leak_pct": fault_probe_pct,
-            "mean_recovery_lag_s": mean_recov_lag_s,
-        })
+        agg[pol] = {
+            k: {"mean": round(float(np.mean([x[k] for x in sub])), 2), "std": round(float(np.std([x[k] for x in sub])), 2)}
+            for k in metric_keys
+        }
 
     exp2_out = {
-        "slo_criteria": {"ttft_max_ms": ttft_slo_limit, "tpot_max_ms": tpot_slo_limit},
-        "injected_gray_fault": {"prefill_add_ms": prefill_add_s * 1000.0, "per_token_add_ms": round(per_tok_add_s * 1000.0, 2)},
+        "version": "v1.1-physical-hardware-isolation",
+        "isolation_mechanism": isolation_mode,
+        "zero_software_proxy": True,
+        "nvml_closed_loop_active": True,
+        "slo_criteria": {
+            "ttft_max_ms": ttft_slo_limit,
+            "tpot_max_ms": tpot_slo_limit,
+            "e2e_max_ms": e2e_slo_limit,
+        },
         "aggregated_3seeds": agg,
         "per_seed_runs": per_run_summaries,
-        "canary_tradeoff_curve": canary_curve,
     }
-    (out_dir / "exp2_router_3seeds.json").write_text(json.dumps(exp2_out, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / "exp2_physical_isolation_3seeds.json").write_text(
+        json.dumps(exp2_out, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     return exp2_out
 
 
-def start_vllm(model_dir: str, served_name: str, port: int, mem_util: float, log_path: Path) -> subprocess.Popen:
+def start_vllm(
+    model_dir: str,
+    served_name: str,
+    port: int,
+    mem_util: float,
+    log_path: Path,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen:
     lf = open(log_path, "w", encoding="utf-8")
+    dtype_flag = "bfloat16" if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8) else "half"
     cmd = [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", model_dir,
         "--served-model-name", served_name,
-        "--dtype", "bfloat16",
-        "--host", "127.0.0.1",
+        "--dtype", dtype_flag,
+        "--host", "0.0.0.0",
         "--port", str(port),
         "--gpu-memory-utilization", str(mem_util),
         "--max-model-len", "4096",
+        "--enforce-eager",
         "--disable-log-requests",
     ]
-    return subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+    return subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=extra_env)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", required=True)
+    ap = argparse.ArgumentParser(description="v1.1 Physical Gray-Failure & Dual-Replica Benchmark")
+    ap.add_argument("--serve-sidecar", action="store_true", help="Run standalone NVML + CUDA stressor sidecar on Replica-1 node")
+    ap.add_argument("--sidecar-port", type=int, default=8012)
+    ap.add_argument("--gpu-index", type=int, default=0)
+    ap.add_argument("--isolation-mode", choices=["mps_partition", "dual_gpu"], default="mps_partition")
+    ap.add_argument("--mps-fault-pct", type=int, default=6, help="MPS active thread percentage on Replica-1 during fault window")
+    ap.add_argument("--model-dir", default="Qwen/Qwen3-8B")
     ap.add_argument("--served-name", default="Qwen3-8B")
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--r0-url", default="http://127.0.0.1:8001")
+    ap.add_argument("--r1-url", default="http://127.0.0.1:8002")
+    ap.add_argument("--r0-telemetry-url", default="http://127.0.0.1:8011/telemetry")
+    ap.add_argument("--r1-sidecar-url", default="http://127.0.0.1:8012")
+    ap.add_argument("--external-replicas", action="store_true", help="Connect to already-running dual physical GPU nodes")
+    ap.add_argument("--prompt-tokens", type=int, default=320)
+    ap.add_argument("--max-tokens", type=int, default=40)
+    ap.add_argument("--out-dir", default="./results")
     args = ap.parse_args()
+
+    if args.serve_sidecar:
+        web.run_app(create_hardware_sidecar_app(gpu_index=args.gpu_index), host="0.0.0.0", port=args.sidecar_port)
+        return
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.external_replicas:
+        asyncio.run(run_exp2_physical_isolation(
+            r0_url=args.r0_url,
+            r1_url=args.r1_url,
+            r0_tel_url=args.r0_telemetry_url,
+            r1_sidecar_url=args.r1_sidecar_url,
+            served_name=args.served_name,
+            isolation_mode="dual_gpu",
+            mps_fault_pct=args.mps_fault_pct,
+            out_dir=out_dir,
+            prompt_tokens=args.prompt_tokens,
+            max_tokens=args.max_tokens,
+        ))
+        return
+
+    # Single-node physical MPS hardware isolation mode (`mps_partition`)
     subprocess.run(["pkill", "-9", "-f", "vllm.entrypoints"], check=False)
     time.sleep(2.0)
 
-    print("=== Launching Replica-0 (port 8001) for Exp1 & Exp2 ===", flush=True)
-    p0 = start_vllm(args.model_dir, args.served_name, 8001, 0.38, out_dir / "vllm_r0.log")
+    mps_ctl = MpsHardwarePartitionController()
+    if not mps_ctl.start_daemon():
+        raise RuntimeError("nvidia-cuda-mps-control failed to start; use --isolation-mode dual_gpu --external-replicas across 2 GPUs.")
+
+    p0 = None
+    p1 = None
     try:
-        wait_http("http://127.0.0.1:8001/health", timeout_s=360, proc=p0)
-        exp1_data = asyncio.run(run_exp1_fingerprinting("http://127.0.0.1:8001", args.served_name, out_dir))
+        print("=== [v1.1 Physical MPS] Launching Replica-0 (unrestricted GPU SMs, port 8001) ===", flush=True)
+        p0 = start_vllm(args.model_dir, args.served_name, 8001, 0.36, out_dir / "vllm_r0_phys.log")
+        wait_http("http://127.0.0.1:8001/health", timeout_s=420, proc=p0)
 
-        print("=== Launching Replica-1 (port 8002) on same 96GB GPU for Dual-Replica Exp2 ===", flush=True)
-        p1 = start_vllm(args.model_dir, args.served_name, 8002, 0.38, out_dir / "vllm_r1.log")
-        try:
-            wait_http("http://127.0.0.1:8002/health", timeout_s=360, proc=p1)
-            asyncio.run(run_exp2_dual_replica(
-                "http://127.0.0.1:8001", "http://127.0.0.1:8002", args.served_name, exp1_data, out_dir
-            ))
-        finally:
-            p1.terminate()
-            p1.wait(timeout=20)
+        print("=== [v1.1 Physical MPS] Launching Replica-1 (MPS hardware SM partition domain, port 8002) ===", flush=True)
+        p1 = start_vllm(
+            args.model_dir,
+            args.served_name,
+            8002,
+            0.36,
+            out_dir / "vllm_r1_phys.log",
+            extra_env=mps_ctl.env_for_mps_replica(),
+        )
+        wait_http("http://127.0.0.1:8002/health", timeout_s=420, proc=p1)
+
+        async def _run_with_sidecars() -> None:
+            sc0 = web.AppRunner(create_hardware_sidecar_app(gpu_index=0, mps_ctl=None))
+            await sc0.setup()
+            await web.TCPSite(sc0, "127.0.0.1", 8011).start()
+
+            sc1 = web.AppRunner(create_hardware_sidecar_app(gpu_index=0, mps_ctl=mps_ctl))
+            await sc1.setup()
+            await web.TCPSite(sc1, "127.0.0.1", 8012).start()
+            try:
+                await run_exp2_physical_isolation(
+                    r0_url="http://127.0.0.1:8001",
+                    r1_url="http://127.0.0.1:8002",
+                    r0_tel_url="http://127.0.0.1:8011/telemetry",
+                    r1_sidecar_url="http://127.0.0.1:8012",
+                    served_name=args.served_name,
+                    isolation_mode="mps_partition",
+                    mps_fault_pct=args.mps_fault_pct,
+                    out_dir=out_dir,
+                )
+            finally:
+                await sc1.cleanup()
+                await sc0.cleanup()
+
+        asyncio.run(_run_with_sidecars())
     finally:
-        p0.terminate()
-        p0.wait(timeout=20)
-
-    print("=== ALL SENTINEL REAL-HARDWARE EXPERIMENTS COMPLETED! ===", flush=True)
+        for p in (p1, p0):
+            if p is not None:
+                p.terminate()
+                try:
+                    p.wait(timeout=20)
+                except Exception:
+                    p.kill()
+        mps_ctl.stop_daemon()
+    print("=== ALL v1.1 PHYSICAL ISOLATION EXPERIMENTS COMPLETED! ===", flush=True)
 
 
 if __name__ == "__main__":

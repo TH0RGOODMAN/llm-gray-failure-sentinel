@@ -3,7 +3,7 @@
 [![CI](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](./src/sentinel_router.py)
 [![Engine](https://img.shields.io/badge/Engine-Dual--Replica%20vLLM%20%7C%20OpenAI%20SSE-00A67E)](./src/run_sentinel_experiments.py)
-[![Hardware](https://img.shields.io/badge/Hardware-NVIDIA%20Blackwell%2096GB%20GDDR7-76B900?logo=nvidia&logoColor=white)](./results/exp1_fault_fingerprints.json)
+[![Hardware](https://img.shields.io/badge/Hardware-96GB%20Blackwell%20%2B%20Dual%20Physical%20L4%2024GB-76B900?logo=nvidia&logoColor=white)](./results/exp2_physical_isolation_3seeds.json)
 [![Companion Repo](https://img.shields.io/badge/Companion-SLO--Guard%20(Single--Node%20QoS)-6C3483)](https://github.com/TH0RGOODMAN/llm-serving-guard-96g)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
@@ -11,9 +11,11 @@
 
 In production Large Language Model (LLM) inference clusters, the hardest reliability incidents are not hard GPU crashes, but **silent "Gray Failures"** (co-located compute contention, HBM/GDDR7 bandwidth saturation, thermal/power throttling, or PCIe DMA stalls) where `/health` continues returning `HTTP 200 OK` while tail latency degrades `2×–5×`.
 
-Evaluated on an **NVIDIA RTX PRO 6000 Blackwell Server Edition (`96 GB` GDDR7)** running unquantized **`Qwen/Qwen3-8B` (`BF16`)** across dual independent `vLLM` replicas, **Sentinel-Router** provides:
-1. **Cross-Layer Gray-Failure Fingerprinting (`NVML + Passive SSE Telemetry`)**: Reveals why pure latency ratios suffer CUDA time-slicing ambiguity (`56.25%` 4-class accuracy, though `100%` severe-fault recall) and resolves all three fault regimes (`SM Compute Contention`, `GDDR7 Bandwidth Saturation`, `PCIe DMA Congestion`) to **`91.07%` overall accuracy (`100%` recall across all 3 fault modes)** by fusing GPU power draw and memory-controller utilization.
-2. **Sub-Second Straggler Quarantine & Canary Auto-Healing (`src/sentinel_router.py`)**: Combines **in-flight stall discounting**, **first-token early quarantine**, and **single-request periodic canary probing (`2.4s`)**. Across 3 random seeds (`756` real streaming traces), Sentinel-Router slashes fault-window user traffic leakage by **`5.1×`** (`48.7% → 9.5%`), boosts fault-window user SLO attainment from **`51.3% → 90.5%`**, cuts user P90 TTFT by **`4.6×`** (`432.1 ms → 93.2 ms`), and automatically restores **`53.3%`** balanced replica share within **`~2.0s`** after fault clearance.
+Evaluated across an **NVIDIA RTX PRO 6000 Blackwell Server Edition (`96 GB` GDDR7)** and **two physically isolated NVIDIA L4 (`2 × 24 GB` Ada Lovelace, zero software fault proxy)** running unquantized **`Qwen/Qwen3-8B` (`BF16`)** on `vLLM`, **Sentinel-Router (`v1.1`)** provides:
+1. **Live Cross-Layer Gray-Failure Fingerprinting (`pynvml` / HTTP `/telemetry` Sidecar + Passive SSE Telemetry)**: Reveals why pure latency ratios suffer CUDA time-slicing ambiguity (`56.25%` 4-class accuracy, though `100%` severe-fault recall) and resolves all three fault regimes (`SM Compute Contention`, `VRAM Bandwidth Saturation`, `PCIe DMA Congestion`) to **`91.07%` overall accuracy (`100%` recall across all 3 fault modes)** by fusing live GPU power draw, SM clocks, and memory-controller utilization directly inside `src/sentinel_router.py`.
+2. **Sub-Second Straggler Quarantine & Canary Auto-Healing (`src/sentinel_router.py`)**: Combines **in-flight stall discounting**, **first-token early quarantine**, **live NVML root-cause classification**, and **single-request periodic canary probing (`2.4s`)**:
+   - **96GB Blackwell Dual-`vLLM` Benchmark (`756` streaming traces, 3 seeds)**: Slashes fault-window user traffic leakage by **`5.1×`** (`48.7% → 9.5%`), boosts fault-window user SLO attainment from **`51.3% → 90.5%`**, cuts user P90 TTFT by **`4.6×`** (`432.1 ms → 93.2 ms`), and restores **`53.3%`** balanced share within **`~2.0s`**.
+   - **v1.1 Zero-Software-Proxy Dual-Physical-GPU Validation (`2 × NVIDIA L4 24GB`, `756` streaming traces, 3 seeds)**: With `Replica-0` on clean physical GPU Node-0 and `Replica-1` on separate physical GPU Node-1 injected with real CUDA `FP16/BF16` GEMM + GDDR6 copy contention (`COMPOUND_GRAY_STRESSOR`) and live `/telemetry` NVML sidecars, Sentinel-Router reduces non-canary straggler leakage by **`73.5%` vs `round_robin` (`48.72% → 12.91%`)** and **`61.3%` vs `least_inflight` (`33.33% → 12.91%`)**, raises fault-window user SLO attainment from **`56.41%` (`round_robin`) / `69.23%` (`least_inflight`) to `87.09%`** (`90.48%` overall 3-phase SLO), cuts user P90 TTFT by **`39.4%`** (`621.9 ms → 377.1 ms`), and automatically heals post-fault traffic share (`44.4%`).
 
 > **Two-Layer Reliability Stack**: Pair **Sentinel-Router** (*cluster-level inter-replica gray-failure isolation & auto-healing*) with **[SLO-Guard (`llm-serving-guard-96g`)](https://github.com/TH0RGOODMAN/llm-serving-guard-96g)** (*node-level dual-lane prefill isolation & KV-waterline graceful degradation*) for end-to-end LLM serving resilience.
 
@@ -72,6 +74,16 @@ Two independent `vLLM` instances (`Replica-0` on `port 8001`, `Replica-1` on `po
 | **`round_robin`** | `51.3% ± 0.0%` | `77.4% ± 0.0%` | `432.1 ± 0.9` | `438.3 ± 1.0` | `48.7%` | `53.3%` |
 | **`least_inflight`** | `51.3% ± 0.0%` | `77.4% ± 0.0%` | `431.7 ± 1.3` | `438.2 ± 0.9` | `48.7%` | `53.3%` |
 | **`sentinel` (Ours)** | **`90.5% ± 5.1%`** | **`90.9% ± 1.1%`** | **`93.2 ± 1.0` (`4.6×` faster)** | **`187.3 ± 132.0` (`2.3×`)** | **`9.5%` (`-80.5%`)** | **`53.3%` (Auto-Healed)** |
+
+### v1.1 Zero-Software-Proxy Dual-Physical-GPU Validation (`2 × NVIDIA L4 24GB`, `Qwen3-8B` BF16, `Seeds = 101, 102, 103`)
+
+To eliminate single-GPU co-tenancy interference and remove any software fault-injection proxy, `v1.1` validates `Sentinel-Router` across **two physically separate `NVIDIA L4 24GB` GPU nodes** (`isolation_mechanism = dual_gpu`, `zero_software_proxy = true`, `nvml_closed_loop_active = true`, archived in [`results/exp2_physical_isolation_3seeds.json`](./results/exp2_physical_isolation_3seeds.json) and [`results/exp2_physical_isolation_traces.csv`](./results/exp2_physical_isolation_traces.csv)). During Phase II (`7.0–20.5s`), physical GPU Node-1 executes real CUDA Tensor-Core GEMM + GDDR6 copy contention (`COMPOUND_GRAY_STRESSOR`, degrading decode TPOT from `62.0 ms → 175.0 ms`) while live HTTP `/telemetry` NVML sidecars stream physical GPU power and memory-controller utilization into `Sentinel-Router`:
+
+| Routing Policy (`2 × Physical L4`) | Fault-Window User SLO (`%`) | Overall 3-Phase SLO (`%`) | User TTFT P90 (`ms`) | E2E P95 (`ms`) | Non-Canary Leak (`%`) | Post-Fault R1 Share (`%`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`round_robin`** | `56.41% ± 0.00%` | `76.59% ± 0.56%` | `621.9 ± 8.4` | `7,597.0 ± 140.5` | `48.72%` | `53.33%` |
+| **`least_inflight`** | `69.23% ± 0.00%` | `82.14% ± 0.00%` | `582.6 ± 23.0` | `7,124.9 ± 82.1` | `33.33%` | `53.33%` |
+| **`sentinel` (`v1.1` Live NVML)** | **`87.09% ± 3.56%`** | **`90.48% ± 2.57%`** | **`377.1 ± 31.0` (`-39.4%`)** | **`5,853.7 ± 819.1`** | **`12.91%` (`-73.5%`)** | **`44.44%` (Auto-Healed)** |
 
 ---
 

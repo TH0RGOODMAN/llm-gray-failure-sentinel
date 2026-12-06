@@ -1,36 +1,50 @@
 #!/usr/bin/env python3
 """
-SentinelRouter: Passive Streaming Telemetry Gray-Failure Detection & Health-Aware LLM Load Balancer
-===================================================================================================
-Addresses silent "gray failures" (SM thermal/clock throttling, HBM/GDDR7 bandwidth contention,
-or PCIe host-device stalls) in multi-replica OpenAI-compatible LLM inference clusters where
-`/health` continues returning HTTP 200 OK while tail TTFT/TPOT degrades 2x-5x.
+SentinelRouter: Cross-Layer NVML + Passive SSE Telemetry Gray-Failure Detection & Self-Healing Router
+=====================================================================================================
+Addresses silent "gray failures" (SM Tensor-Core contention, thermal/clock throttling, HBM/GDDR7
+bandwidth saturation, or PCIe host-device stalls) in multi-replica OpenAI-compatible LLM inference
+clusters where `/health` continues returning HTTP 200 OK while tail TTFT/TPOT degrades 2x-5x.
 
-Supported Routing Policies (`--policy`):
-- `round_robin`    : Standard stateless cyclic dispatch across replicas.
-- `least_inflight` : Dispatches to the replica with the fewest active streaming connections.
-- `sentinel`       : Passive SSE TTFT/TPOT EWMA health scoring, orthogonal fault-mode
-                     fingerprinting, quadratic health-weighted dispatch, and periodic canary
-                     probing for automatic post-fault recovery.
+v1.1 Closed-Loop Capabilities:
+- Lightweight NVML Hardware Telemetry Ingestion:
+  1) Local in-process `pynvml` / `nvidia-smi` async background poller (`--enable-nvml`, `--replica-gpus`),
+  2) Remote per-replica HTTP sidecar polling (`--telemetry-urls`) or `X-Replica-Telemetry` response headers,
+  3) Push webhook (`POST /sentinel/telemetry`) for distributed GPU node agents.
+- Cross-layer fault mode decoupling (`classify_cross_layer_mode`) breaking CUDA time-slicing ambiguity
+  between `SM_COMPUTE_CONTENTION` and `VRAM_BW_DEGRADATION`, with automatic fallback to Roofline
+  latency-ratio classification (`classify_fault_mode`) when hardware sensors are unavailable.
+- Sub-second straggler isolation (live in-flight stall penalty + mid-stream TTFT quarantine) and
+  bounded single-request periodic canary probing for fast post-fault auto-healing.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import math
 import random
+import subprocess
 import time
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 
+try:
+    import pynvml  # type: ignore[import-not-found]
+
+    HAS_PYNVML = True
+except Exception:
+    pynvml = None  # type: ignore[assignment]
+    HAS_PYNVML = False
+
 
 def classify_fault_mode(ttft_ratio: float, tpot_ratio: float, jitter_ratio: float = 1.0) -> str:
     """
-    Orthogonal gray-failure mode classifier based on Roofline sensitivity decoupling:
+    Latency-only Roofline sensitivity classifier (used when NVML sensors are unavailable):
     - Prefill (`TTFT`) is Tensor-Core compute-bound -> disproportionate TTFT spike indicates SM contention.
     - Decode (`TPOT`) is VRAM bandwidth-bound -> disproportionate TPOT inflation indicates memory-BW throttle.
     - High transient TTFT/ITL burstiness without sustained TPOT shift indicates PCIe/DMA or host stall.
@@ -42,6 +56,88 @@ def classify_fault_mode(ttft_ratio: float, tpot_ratio: float, jitter_ratio: floa
     if ttft_ratio >= 1.55 and ttft_ratio > tpot_ratio * 1.25:
         return "SM_COMPUTE_CONTENTION"
     return "PCIE_DMA_OR_HOST_STALL"
+
+
+def classify_cross_layer_mode(
+    ttft_ratio: float,
+    tpot_ratio: float,
+    jitter_ratio: float,
+    power_w: float,
+    mem_bw_util_pct: float,
+    base_power_w: float,
+    base_mem_bw_pct: float,
+    sm_clock_mhz: float = 0.0,
+    base_sm_clock_mhz: float = 0.0,
+) -> str:
+    """
+    Cross-layer gray-failure classifier fusing passive SSE latency ratios with lightweight NVML
+    physical telemetry (GPU power draw, memory-controller utilization, and SM clock frequency).
+    Breaks the ~2.1x symmetric TTFT/TPOT CUDA time-slicing overlap between SM GEMM contention
+    and VRAM bandwidth saturation.
+    """
+    clock_throttled = (
+        base_sm_clock_mhz > 300.0
+        and sm_clock_mhz > 0.0
+        and (sm_clock_mhz / base_sm_clock_mhz) < 0.75
+    )
+    if ttft_ratio >= 1.50 or tpot_ratio >= 1.48 or clock_throttled:
+        pwr_surge = base_power_w > 15.0 and power_w >= max(base_power_w * 1.16, base_power_w + 8.0)
+        mem_starved = base_mem_bw_pct > 25.0 and mem_bw_util_pct < base_mem_bw_pct * 0.83
+        if pwr_surge or mem_starved or clock_throttled:
+            return "SM_COMPUTE_CONTENTION"
+        return "VRAM_BW_DEGRADATION"
+
+    mem_dropped_mild = base_mem_bw_pct > 30.0 and mem_bw_util_pct < base_mem_bw_pct * 0.93
+    if jitter_ratio >= 1.25 or tpot_ratio >= 1.08 or (mem_dropped_mild and ttft_ratio >= 1.05):
+        if jitter_ratio >= 1.25 or mem_dropped_mild or tpot_ratio >= 1.18:
+            return "PCIE_DMA_OR_HOST_STALL"
+    return "HEALTHY"
+
+
+def read_local_gpu_nvml(gpu_index: int = 0) -> dict[str, float] | None:
+    """Reads instantaneous lightweight NVML counters for `gpu_index` (~0.1 ms via pynvml)."""
+    if HAS_PYNVML:
+        try:
+            pynvml.nvmlInit()
+            h = pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
+            pwr_w = float(pynvml.nvmlDeviceGetPowerUsage(h)) / 1000.0
+            util = pynvml.nvmlDeviceGetUtilizationRates(h)
+            clk = float(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM))
+            temp = float(pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU))
+            return {
+                "power_w": round(pwr_w, 2),
+                "gpu_util_pct": float(util.gpu),
+                "mem_bw_util_pct": float(util.memory),
+                "sm_clock_mhz": round(clk, 1),
+                "temp_c": round(temp, 1),
+            }
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                str(gpu_index),
+                "--query-gpu=power.draw,utilization.gpu,utilization.memory,clocks.current.sm,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if not out:
+            return None
+        parts = [x.strip() for x in out.splitlines()[0].split(",")]
+        return {
+            "power_w": float(parts[0]),
+            "gpu_util_pct": float(parts[1]),
+            "mem_bw_util_pct": float(parts[2]),
+            "sm_clock_mhz": float(parts[3]),
+            "temp_c": float(parts[4]),
+        }
+    except Exception:
+        return None
 
 
 @dataclass
@@ -62,8 +158,53 @@ class ReplicaHealthState:
     diagnosed_mode: str = "HEALTHY"
     last_dispatch_ts: float = 0.0
     calibrated_samples: int = 0
+    # Cross-layer NVML hardware sensor state
+    hw_telemetry_active: bool = False
+    hw_last_update_ts: float = 0.0
+    latest_power_w: float = 0.0
+    latest_mem_bw_pct: float = 0.0
+    latest_gpu_util_pct: float = 0.0
+    latest_sm_clock_mhz: float = 0.0
+    latest_temp_c: float = 0.0
+    baseline_power_w: float = 0.0
+    baseline_mem_bw_pct: float = 0.0
+    baseline_sm_clock_mhz: float = 0.0
     _calib_ttfts: list[float] = field(default_factory=list, repr=False)
     _calib_tpots: list[float] = field(default_factory=list, repr=False)
+    _calib_powers: list[float] = field(default_factory=list, repr=False)
+    _calib_mem_bws: list[float] = field(default_factory=list, repr=False)
+    _calib_clocks: list[float] = field(default_factory=list, repr=False)
+
+    def ingest_hardware_telemetry(
+        self,
+        power_w: float,
+        mem_bw_util_pct: float,
+        gpu_util_pct: float = 0.0,
+        sm_clock_mhz: float = 0.0,
+        temp_c: float = 0.0,
+    ) -> None:
+        """Updates live NVML physical telemetry for this replica and calibrates nominal baselines."""
+        self.hw_telemetry_active = True
+        self.hw_last_update_ts = time.perf_counter()
+        self.latest_power_w = float(power_w)
+        self.latest_mem_bw_pct = float(mem_bw_util_pct)
+        self.latest_gpu_util_pct = float(gpu_util_pct)
+        self.latest_sm_clock_mhz = float(sm_clock_mhz)
+        self.latest_temp_c = float(temp_c)
+
+        if len(self._calib_powers) < 5 and not self.quarantined and self.health_score >= 0.85:
+            if power_w > 1.0:
+                self._calib_powers.append(float(power_w))
+                sp = sorted(self._calib_powers)
+                self.baseline_power_w = sp[len(sp) // 2]
+            if mem_bw_util_pct >= 0.0:
+                self._calib_mem_bws.append(float(mem_bw_util_pct))
+                sm = sorted(self._calib_mem_bws)
+                self.baseline_mem_bw_pct = sm[len(sm) // 2]
+            if sm_clock_mhz > 100.0:
+                self._calib_clocks.append(float(sm_clock_mhz))
+                sc = sorted(self._calib_clocks)
+                self.baseline_sm_clock_mhz = sc[len(sc) // 2]
 
     def update_from_stream(self, ttft_ms: float, tpot_ms: float | None, itl_p95_ms: float | None, alpha: float = 0.35) -> None:
         eff_tpot = tpot_ms if (tpot_ms is not None and tpot_ms > 0.1) else self.ewma_tpot_ms
@@ -85,7 +226,14 @@ class ReplicaHealthState:
 
         inst_ttft_r = ttft_ms / max(1.0, self.baseline_ttft_ms)
         inst_tpot_r = eff_tpot / max(0.5, self.baseline_tpot_ms)
-        is_recovering = self.quarantined and (inst_ttft_r < 1.30 and inst_tpot_r < 1.28)
+        is_recovering = self.quarantined and (inst_ttft_r < 1.35 and inst_tpot_r < 1.32)
+        if is_recovering:
+            # Cap extreme historical spike carry-over so a genuinely healthy canary probe
+            # restores the replica out of quarantine deterministically.
+            self.ewma_ttft_ms = min(self.ewma_ttft_ms, 1.85 * self.baseline_ttft_ms)
+            self.ewma_tpot_ms = min(self.ewma_tpot_ms, 1.75 * self.baseline_tpot_ms)
+            self.ewma_itl_p95_ms = min(self.ewma_itl_p95_ms, 1.85 * self.baseline_tpot_ms)
+
         eff_alpha = 0.78 if is_recovering else alpha
         self.ewma_ttft_ms = (1.0 - eff_alpha) * self.ewma_ttft_ms + eff_alpha * ttft_ms
         self.ewma_tpot_ms = (1.0 - eff_alpha) * self.ewma_tpot_ms + eff_alpha * eff_tpot
@@ -95,10 +243,32 @@ class ReplicaHealthState:
         tpot_ratio = self.ewma_tpot_ms / max(0.5, self.baseline_tpot_ms)
         jitter_ratio = self.ewma_itl_p95_ms / max(0.5, self.baseline_tpot_ms)
 
-        self.diagnosed_mode = classify_fault_mode(ttft_ratio, tpot_ratio, jitter_ratio)
+        fresh_hw = self.hw_telemetry_active and (time.perf_counter() - self.hw_last_update_ts) <= 15.0
+        if fresh_hw and self.baseline_power_w > 0.0:
+            self.diagnosed_mode = classify_cross_layer_mode(
+                ttft_ratio=ttft_ratio,
+                tpot_ratio=tpot_ratio,
+                jitter_ratio=jitter_ratio,
+                power_w=self.latest_power_w,
+                mem_bw_util_pct=self.latest_mem_bw_pct,
+                base_power_w=self.baseline_power_w,
+                base_mem_bw_pct=self.baseline_mem_bw_pct,
+                sm_clock_mhz=self.latest_sm_clock_mhz,
+                base_sm_clock_mhz=self.baseline_sm_clock_mhz,
+            )
+        else:
+            self.diagnosed_mode = classify_fault_mode(ttft_ratio, tpot_ratio, jitter_ratio)
 
-        # Composite latency inflation penalty: excess above 1.15x decays health exponentially
+        # Composite latency + optional NVML physical sensor penalty
         excess = max(0.0, 0.45 * (ttft_ratio - 1.15) + 0.55 * (tpot_ratio - 1.12))
+        if fresh_hw:
+            # Proactive clock-throttling / thermal penalty even before queue buildup explodes
+            if self.baseline_sm_clock_mhz > 300.0 and 0.0 < self.latest_sm_clock_mhz < 0.72 * self.baseline_sm_clock_mhz:
+                clk_drop = 0.72 - (self.latest_sm_clock_mhz / self.baseline_sm_clock_mhz)
+                excess += 1.2 * clk_drop
+            if self.latest_temp_c >= 85.0:
+                excess += 0.08 * (self.latest_temp_c - 84.0)
+
         raw_h = math.exp(-1.85 * excess)
         self.health_score = round(max(0.03, min(1.0, raw_h)), 4)
         self.quarantined = self.health_score < 0.32
@@ -113,6 +283,10 @@ class RouterConfig:
     ewma_alpha: float = 0.38
     canary_interval_s: float = 2.6
     rng_seed: int = 42
+    enable_local_nvml: bool = False
+    replica_gpu_indices: list[int] | None = None
+    replica_telemetry_urls: list[str] | None = None
+    nvml_poll_interval_s: float = 0.5
 
 
 class SentinelRouter:
@@ -125,6 +299,7 @@ class SentinelRouter:
             for i, u in enumerate(cfg.replica_urls)
         ]
         self.session: aiohttp.ClientSession | None = None
+        self._nvml_task: asyncio.Task[None] | None = None
         self.history: list[dict[str, Any]] = []
         self.t_start = time.perf_counter()
 
@@ -132,10 +307,60 @@ class SentinelRouter:
         timeout = aiohttp.ClientTimeout(total=300, connect=10, sock_read=240)
         connector = aiohttp.TCPConnector(limit=256, keepalive_timeout=60)
         self.session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        if self.cfg.enable_local_nvml or self.cfg.replica_telemetry_urls:
+            self._nvml_task = asyncio.create_task(self._nvml_poll_loop())
 
     async def cleanup(self, app: web.Application) -> None:
+        if self._nvml_task is not None:
+            self._nvml_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._nvml_task
+            self._nvml_task = None
         if self.session:
             await self.session.close()
+
+    async def _nvml_poll_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                # 1) Remote per-replica sidecar /telemetry endpoints (if configured)
+                if self.cfg.replica_telemetry_urls and self.session is not None:
+                    for idx, t_url in enumerate(self.cfg.replica_telemetry_urls):
+                        if idx >= len(self.replicas) or not t_url:
+                            continue
+                        try:
+                            async with self.session.get(t_url, timeout=aiohttp.ClientTimeout(total=1.2)) as tr:
+                                if tr.status == 200:
+                                    d = await tr.json()
+                                    self.replicas[idx].ingest_hardware_telemetry(
+                                        power_w=float(d.get("power_w", 0.0)),
+                                        mem_bw_util_pct=float(d.get("mem_bw_util_pct", 0.0)),
+                                        gpu_util_pct=float(d.get("gpu_util_pct", 0.0)),
+                                        sm_clock_mhz=float(d.get("sm_clock_mhz", 0.0)),
+                                        temp_c=float(d.get("temp_c", 0.0)),
+                                    )
+                        except Exception:
+                            pass
+
+                # 2) Local host NVML polling per replica GPU index
+                if self.cfg.enable_local_nvml:
+                    gpu_ids = self.cfg.replica_gpu_indices or list(range(len(self.replicas)))
+                    for idx, rep in enumerate(self.replicas):
+                        gid = gpu_ids[idx] if idx < len(gpu_ids) else gpu_ids[-1]
+                        snap = await loop.run_in_executor(None, read_local_gpu_nvml, gid)
+                        if snap is not None:
+                            rep.ingest_hardware_telemetry(
+                                power_w=snap["power_w"],
+                                mem_bw_util_pct=snap["mem_bw_util_pct"],
+                                gpu_util_pct=snap["gpu_util_pct"],
+                                sm_clock_mhz=snap["sm_clock_mhz"],
+                                temp_c=snap["temp_c"],
+                            )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(max(0.1, self.cfg.nvml_poll_interval_s))
 
     def select_replica(self) -> tuple[ReplicaHealthState, bool]:
         now = time.perf_counter()
@@ -180,6 +405,25 @@ class SentinelRouter:
             "history_tail": self.history[-40:],
         })
 
+    async def handle_telemetry_push(self, request: web.Request) -> web.Response:
+        """Webhook allowing per-node NVML sidecars to push live physical GPU counters."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        rep_id = str(body.get("replica_id", ""))
+        target = next((r for r in self.replicas if r.replica_id == rep_id), None)
+        if target is None:
+            return web.json_response({"error": f"unknown replica_id '{rep_id}'"}, status=404)
+        target.ingest_hardware_telemetry(
+            power_w=float(body.get("power_w", 0.0)),
+            mem_bw_util_pct=float(body.get("mem_bw_util_pct", 0.0)),
+            gpu_util_pct=float(body.get("gpu_util_pct", 0.0)),
+            sm_clock_mhz=float(body.get("sm_clock_mhz", 0.0)),
+            temp_c=float(body.get("temp_c", 0.0)),
+        )
+        return web.json_response({"ok": True, "replica_id": rep_id, "hw_telemetry_active": target.hw_telemetry_active})
+
     async def handle_reset(self, request: web.Request) -> web.Response:
         body = await request.json() if request.can_read_body else {}
         if "policy" in body:
@@ -195,6 +439,22 @@ class SentinelRouter:
 
     async def handle_history(self, request: web.Request) -> web.Response:
         return web.json_response({"policy": self.cfg.policy, "records": self.history})
+
+    def _ingest_header_telemetry_if_present(self, rep: ReplicaHealthState, headers: Any) -> None:
+        raw_hdr = headers.get("X-Replica-Telemetry")
+        if not raw_hdr:
+            return
+        try:
+            d = json.loads(raw_hdr)
+            rep.ingest_hardware_telemetry(
+                power_w=float(d.get("power_w", 0.0)),
+                mem_bw_util_pct=float(d.get("mem_bw_util_pct", 0.0)),
+                gpu_util_pct=float(d.get("gpu_util_pct", 0.0)),
+                sm_clock_mhz=float(d.get("sm_clock_mhz", 0.0)),
+                temp_c=float(d.get("temp_c", 0.0)),
+            )
+        except Exception:
+            pass
 
     async def handle_chat_completions(self, request: web.Request) -> web.StreamResponse:
         try:
@@ -230,6 +490,7 @@ class SentinelRouter:
                 headers["Authorization"] = request.headers["Authorization"]
 
             async with self.session.post(up_url, json=payload, headers=headers) as up_resp:
+                self._ingest_header_telemetry_if_present(rep, up_resp.headers)
                 if up_resp.status != 200:
                     raw = await up_resp.read()
                     t_done = time.perf_counter()
@@ -248,6 +509,8 @@ class SentinelRouter:
                             "e2e_ms": round((t_done - t0) * 1000.0, 2),
                             "health_after": rep.health_score,
                             "mode_after": rep.diagnosed_mode,
+                            "power_w": rep.latest_power_w,
+                            "mem_bw_pct": rep.latest_mem_bw_pct,
                             "r0_health": self.replicas[0].health_score,
                             "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                         })
@@ -258,6 +521,7 @@ class SentinelRouter:
                         headers={
                             "X-Routed-Replica": rep.replica_id,
                             "X-Canary-Probe": "1" if is_canary else "0",
+                            "X-Diagnosed-Mode": rep.diagnosed_mode,
                         },
                     )
 
@@ -275,6 +539,8 @@ class SentinelRouter:
                         "e2e_ms": round(e2e_ms, 2),
                         "health_after": rep.health_score,
                         "mode_after": rep.diagnosed_mode,
+                        "power_w": rep.latest_power_w,
+                        "mem_bw_pct": rep.latest_mem_bw_pct,
                         "r0_health": self.replicas[0].health_score,
                         "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                     })
@@ -285,6 +551,7 @@ class SentinelRouter:
                         headers={
                             "X-Routed-Replica": rep.replica_id,
                             "X-Canary-Probe": "1" if is_canary else "0",
+                            "X-Diagnosed-Mode": rep.diagnosed_mode,
                         },
                     )
 
@@ -296,6 +563,7 @@ class SentinelRouter:
                         "Cache-Control": "no-cache",
                         "X-Routed-Replica": rep.replica_id,
                         "X-Canary-Probe": "1" if is_canary else "0",
+                        "X-Diagnosed-Mode": rep.diagnosed_mode,
                     },
                 )
                 await stream_resp.prepare(request)
@@ -316,7 +584,8 @@ class SentinelRouter:
                                     rep.inflight_starts.remove(t0)
                                 # Early mid-stream TTFT degradation check before decode completes
                                 early_ttft = (first_tok_t - t0) * 1000.0
-                                if rep.calibrated_samples >= 5 and early_ttft > 1.75 * rep.baseline_ttft_ms:
+                                early_thresh = max(1.75 * rep.baseline_ttft_ms, rep.baseline_ttft_ms + 25.0)
+                                if rep.calibrated_samples >= 5 and early_ttft > early_thresh:
                                     rep.ewma_ttft_ms = 0.5 * rep.ewma_ttft_ms + 0.5 * early_ttft
                                     rep.health_score = min(rep.health_score, 0.22)
                                     rep.quarantined = True
@@ -345,6 +614,8 @@ class SentinelRouter:
                     "e2e_ms": round((t_end - t0) * 1000.0, 2),
                     "health_after": rep.health_score,
                     "mode_after": rep.diagnosed_mode,
+                    "power_w": rep.latest_power_w,
+                    "mem_bw_pct": rep.latest_mem_bw_pct,
                     "r0_health": self.replicas[0].health_score,
                     "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                 })
@@ -378,27 +649,38 @@ def create_app(cfg: RouterConfig) -> web.Application:
     app.on_cleanup.append(router.cleanup)
     app.router.add_get("/sentinel/stats", router.handle_stats)
     app.router.add_get("/sentinel/history", router.handle_history)
+    app.router.add_post("/sentinel/telemetry", router.handle_telemetry_push)
     app.router.add_post("/sentinel/reset", router.handle_reset)
     app.router.add_post("/v1/chat/completions", router.handle_chat_completions)
     return app
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Sentinel Gray-Failure Aware LLM Router")
+    ap = argparse.ArgumentParser(description="Sentinel Cross-Layer Gray-Failure Aware LLM Router")
     ap.add_argument("--replicas", required=True, help="Comma-separated backend URLs")
     ap.add_argument("--policy", choices=["round_robin", "least_inflight", "sentinel"], default="sentinel")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--canary-interval", type=float, default=2.6)
+    ap.add_argument("--enable-nvml", action="store_true", help="Enable local NVML physical sensor polling")
+    ap.add_argument("--replica-gpus", default="", help="Comma-separated local GPU indices per replica (e.g., 0,1)")
+    ap.add_argument("--telemetry-urls", default="", help="Comma-separated per-replica /telemetry URLs")
+    ap.add_argument("--nvml-poll-interval", type=float, default=0.5)
     args = ap.parse_args()
 
     urls = [u.strip() for u in args.replicas.split(",") if u.strip()]
+    gpu_ids = [int(x.strip()) for x in args.replica_gpus.split(",") if x.strip()] or None
+    tel_urls = [u.strip() for u in args.telemetry_urls.split(",") if u.strip()] or None
     cfg = RouterConfig(
         replica_urls=urls,
         policy=args.policy,
         listen_host=args.host,
         listen_port=args.port,
         canary_interval_s=args.canary_interval,
+        enable_local_nvml=args.enable_nvml,
+        replica_gpu_indices=gpu_ids,
+        replica_telemetry_urls=tel_urls,
+        nvml_poll_interval_s=args.nvml_poll_interval,
     )
     web.run_app(create_app(cfg), host=cfg.listen_host, port=cfg.listen_port, print=None)
 
