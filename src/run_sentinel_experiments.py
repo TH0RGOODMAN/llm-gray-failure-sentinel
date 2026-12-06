@@ -284,6 +284,7 @@ async def send_sse_probe(
     model_name: str,
     prompt: str,
     max_tokens: int,
+    req_id: str = "",
 ) -> dict[str, Any]:
     payload = {
         "model": model_name,
@@ -293,6 +294,7 @@ async def send_sse_probe(
         "stream": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    req_headers = {"X-Request-Id": req_id} if req_id else None
     t0 = time.perf_counter()
     first_t = None
     last_t = None
@@ -301,7 +303,7 @@ async def send_sse_probe(
     routed = ""
     is_canary = False
     diag_mode = ""
-    async with session.post(f"{base_url}/v1/chat/completions", json=payload) as resp:
+    async with session.post(f"{base_url}/v1/chat/completions", json=payload, headers=req_headers) as resp:
         ok = resp.status == 200
         routed = resp.headers.get("X-Routed-Replica", "")
         is_canary = resp.headers.get("X-Canary-Probe", "0") == "1"
@@ -428,9 +430,11 @@ async def run_exp2_physical_isolation(
                     async def timed_req(idx: int) -> dict[str, Any]:
                         await asyncio.sleep(idx * 0.35)
                         actual_send = time.perf_counter() - t_exp0
-                        p_txt = make_prompt(rng, prompt_tokens, f"s{seed}-{pol}-{idx}")
-                        r = await send_sse_probe(session, router_url, served_name, p_txt, max_tokens)
+                        req_tag = f"s{seed}-{pol}-{idx}"
+                        p_txt = make_prompt(rng, prompt_tokens, req_tag)
+                        r = await send_sse_probe(session, router_url, served_name, p_txt, max_tokens, req_id=req_tag)
                         r["idx"] = idx
+                        r["req_id"] = req_tag
                         r["send_s"] = round(actual_send, 3)
                         r["phase"] = (
                             "Phase1_Healthy" if actual_send < 7.0
@@ -446,10 +450,11 @@ async def run_exp2_physical_isolation(
 
                     async with session.get(f"{router_url}/sentinel/history") as hr:
                         hist_data = await hr.json()
-                    hist_by_idx = hist_data.get("records", [])
+                    hist_records = hist_data.get("records", [])
+                    hist_by_req_id = {h["req_id"]: h for h in hist_records if h.get("req_id")}
 
                     for idx_r, r in enumerate(reqs):
-                        h_rec = hist_by_idx[idx_r] if idx_r < len(hist_by_idx) else {}
+                        h_rec = hist_by_req_id.get(r["req_id"]) or (hist_records[idx_r] if idx_r < len(hist_records) else {})
                         all_trace_rows.append({
                             "seed": seed,
                             "policy": pol,

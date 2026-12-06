@@ -81,16 +81,27 @@ def classify_cross_layer_mode(
         and (sm_clock_mhz / base_sm_clock_mhz) < 0.75
     )
     if ttft_ratio >= 1.50 or tpot_ratio >= 1.48 or clock_throttled:
-        pwr_surge = base_power_w > 15.0 and power_w >= max(base_power_w * 1.16, base_power_w + 8.0)
-        mem_starved = base_mem_bw_pct > 25.0 and mem_bw_util_pct < base_mem_bw_pct * 0.83
-        if pwr_surge or mem_starved or clock_throttled:
+        pwr_surge = base_power_w > 15.0 and power_w >= max(base_power_w * 1.15, base_power_w + 8.0)
+        mem_starved = base_mem_bw_pct > 25.0 and mem_bw_util_pct < base_mem_bw_pct * 0.85
+        # Power-capped GPUs (e.g., 72W L4 or 150-250W A10G/L40S) cannot exceed TDP under GEMM contention;
+        # instead, Tensor-Core power draw forces SM boost clocks down >12% without saturating VRAM BW.
+        power_cap_clock_droop = (
+            base_sm_clock_mhz > 300.0
+            and sm_clock_mhz > 0.0
+            and (sm_clock_mhz / base_sm_clock_mhz) < 0.88
+            and mem_bw_util_pct < max(85.0, base_mem_bw_pct * 1.03)
+        )
+        if pwr_surge or mem_starved or clock_throttled or power_cap_clock_droop:
             return "SM_COMPUTE_CONTENTION"
         return "VRAM_BW_DEGRADATION"
 
-    mem_dropped_mild = base_mem_bw_pct > 30.0 and mem_bw_util_pct < base_mem_bw_pct * 0.93
-    if jitter_ratio >= 1.25 or tpot_ratio >= 1.08 or (mem_dropped_mild and ttft_ratio >= 1.05):
-        if jitter_ratio >= 1.25 or mem_dropped_mild or tpot_ratio >= 1.18:
-            return "PCIE_DMA_OR_HOST_STALL"
+    mem_dropped_mild = base_mem_bw_pct > 30.0 and mem_bw_util_pct < base_mem_bw_pct * 0.92
+    if (
+        jitter_ratio >= 1.25
+        or (mem_dropped_mild and (tpot_ratio >= 1.08 or ttft_ratio >= 1.10))
+        or tpot_ratio >= 1.25
+    ):
+        return "PCIE_DMA_OR_HOST_STALL"
     return "HEALTHY"
 
 
@@ -150,6 +161,7 @@ class ReplicaHealthState:
     canary_probes: int = 0
     baseline_ttft_ms: float = 120.0
     baseline_tpot_ms: float = 15.0
+    baseline_itl_p95_ms: float = 18.0
     ewma_ttft_ms: float = 120.0
     ewma_tpot_ms: float = 15.0
     ewma_itl_p95_ms: float = 18.0
@@ -171,6 +183,7 @@ class ReplicaHealthState:
     baseline_sm_clock_mhz: float = 0.0
     _calib_ttfts: list[float] = field(default_factory=list, repr=False)
     _calib_tpots: list[float] = field(default_factory=list, repr=False)
+    _calib_itls: list[float] = field(default_factory=list, repr=False)
     _calib_powers: list[float] = field(default_factory=list, repr=False)
     _calib_mem_bws: list[float] = field(default_factory=list, repr=False)
     _calib_clocks: list[float] = field(default_factory=list, repr=False)
@@ -213,15 +226,18 @@ class ReplicaHealthState:
         if self.calibrated_samples < 5:
             self._calib_ttfts.append(ttft_ms)
             self._calib_tpots.append(eff_tpot)
+            self._calib_itls.append(max(eff_tpot, eff_itl))
             self.calibrated_samples += 1
             # Use median of initial warmup observations as per-replica hardware baseline
             s_ttft = sorted(self._calib_ttfts)
             s_tpot = sorted(self._calib_tpots)
+            s_itl = sorted(self._calib_itls)
             self.baseline_ttft_ms = max(10.0, s_ttft[len(s_ttft) // 2])
             self.baseline_tpot_ms = max(1.5, s_tpot[len(s_tpot) // 2])
+            self.baseline_itl_p95_ms = max(self.baseline_tpot_ms, s_itl[len(s_itl) // 2])
             self.ewma_ttft_ms = self.baseline_ttft_ms
             self.ewma_tpot_ms = self.baseline_tpot_ms
-            self.ewma_itl_p95_ms = max(self.baseline_tpot_ms, eff_itl)
+            self.ewma_itl_p95_ms = self.baseline_itl_p95_ms
             return
 
         inst_ttft_r = ttft_ms / max(1.0, self.baseline_ttft_ms)
@@ -232,7 +248,7 @@ class ReplicaHealthState:
             # restores the replica out of quarantine deterministically.
             self.ewma_ttft_ms = min(self.ewma_ttft_ms, 1.85 * self.baseline_ttft_ms)
             self.ewma_tpot_ms = min(self.ewma_tpot_ms, 1.75 * self.baseline_tpot_ms)
-            self.ewma_itl_p95_ms = min(self.ewma_itl_p95_ms, 1.85 * self.baseline_tpot_ms)
+            self.ewma_itl_p95_ms = min(self.ewma_itl_p95_ms, 1.85 * self.baseline_itl_p95_ms)
 
         eff_alpha = 0.78 if is_recovering else alpha
         self.ewma_ttft_ms = (1.0 - eff_alpha) * self.ewma_ttft_ms + eff_alpha * ttft_ms
@@ -241,7 +257,7 @@ class ReplicaHealthState:
 
         ttft_ratio = self.ewma_ttft_ms / max(1.0, self.baseline_ttft_ms)
         tpot_ratio = self.ewma_tpot_ms / max(0.5, self.baseline_tpot_ms)
-        jitter_ratio = self.ewma_itl_p95_ms / max(0.5, self.baseline_tpot_ms)
+        jitter_ratio = self.ewma_itl_p95_ms / max(0.5, self.baseline_itl_p95_ms)
 
         fresh_hw = self.hw_telemetry_active and (time.perf_counter() - self.hw_last_update_ts) <= 15.0
         if fresh_hw and self.baseline_power_w > 0.0:
@@ -470,6 +486,7 @@ class SentinelRouter:
                 status=400,
             )
 
+        req_id = request.headers.get("X-Request-Id", "")
         rep, is_canary = self.select_replica()
         t0 = time.perf_counter()
         rep.inflight += 1
@@ -488,6 +505,8 @@ class SentinelRouter:
             headers = {"Content-Type": "application/json"}
             if "Authorization" in request.headers:
                 headers["Authorization"] = request.headers["Authorization"]
+            if req_id:
+                headers["X-Request-Id"] = req_id
 
             async with self.session.post(up_url, json=payload, headers=headers) as up_resp:
                 self._ingest_header_telemetry_if_present(rep, up_resp.headers)
@@ -501,6 +520,7 @@ class SentinelRouter:
                         rep.quarantined = True
                         rep.diagnosed_mode = "UPSTREAM_HTTP_5XX"
                         self.history.append({
+                            "req_id": req_id,
                             "rel_s": round(t0 - self.t_start, 3),
                             "replica": rep.replica_id,
                             "is_canary": is_canary,
@@ -514,15 +534,18 @@ class SentinelRouter:
                             "r0_health": self.replicas[0].health_score,
                             "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                         })
+                    resp_hdrs = {
+                        "X-Routed-Replica": rep.replica_id,
+                        "X-Canary-Probe": "1" if is_canary else "0",
+                        "X-Diagnosed-Mode": rep.diagnosed_mode,
+                    }
+                    if req_id:
+                        resp_hdrs["X-Request-Id"] = req_id
                     return web.Response(
                         body=raw,
                         status=up_resp.status,
                         content_type=up_resp.content_type,
-                        headers={
-                            "X-Routed-Replica": rep.replica_id,
-                            "X-Canary-Probe": "1" if is_canary else "0",
-                            "X-Diagnosed-Mode": rep.diagnosed_mode,
-                        },
+                        headers=resp_hdrs,
                     )
 
                 if not payload.get("stream", False):
@@ -531,6 +554,7 @@ class SentinelRouter:
                     e2e_ms = (t_done - t0) * 1000.0
                     rep.update_from_stream(e2e_ms, None, None, alpha=self.cfg.ewma_alpha)
                     self.history.append({
+                        "req_id": req_id,
                         "rel_s": round(t0 - self.t_start, 3),
                         "replica": rep.replica_id,
                         "is_canary": is_canary,
@@ -544,27 +568,33 @@ class SentinelRouter:
                         "r0_health": self.replicas[0].health_score,
                         "r1_health": self.replicas[1].health_score if len(self.replicas) > 1 else 1.0,
                     })
+                    resp_hdrs = {
+                        "X-Routed-Replica": rep.replica_id,
+                        "X-Canary-Probe": "1" if is_canary else "0",
+                        "X-Diagnosed-Mode": rep.diagnosed_mode,
+                    }
+                    if req_id:
+                        resp_hdrs["X-Request-Id"] = req_id
                     return web.Response(
                         body=raw,
                         status=up_resp.status,
                         content_type=up_resp.content_type,
-                        headers={
-                            "X-Routed-Replica": rep.replica_id,
-                            "X-Canary-Probe": "1" if is_canary else "0",
-                            "X-Diagnosed-Mode": rep.diagnosed_mode,
-                        },
+                        headers=resp_hdrs,
                     )
 
+                sse_hdrs = {
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "X-Routed-Replica": rep.replica_id,
+                    "X-Canary-Probe": "1" if is_canary else "0",
+                    "X-Diagnosed-Mode": rep.diagnosed_mode,
+                }
+                if req_id:
+                    sse_hdrs["X-Request-Id"] = req_id
                 stream_resp = web.StreamResponse(
                     status=200,
                     reason="OK",
-                    headers={
-                        "Content-Type": "text/event-stream",
-                        "Cache-Control": "no-cache",
-                        "X-Routed-Replica": rep.replica_id,
-                        "X-Canary-Probe": "1" if is_canary else "0",
-                        "X-Diagnosed-Mode": rep.diagnosed_mode,
-                    },
+                    headers=sse_hdrs,
                 )
                 await stream_resp.prepare(request)
                 buf = b""
@@ -606,6 +636,7 @@ class SentinelRouter:
                 rep.update_from_stream(ttft_ms, tpot_ms, itl_p95, alpha=self.cfg.ewma_alpha)
 
                 self.history.append({
+                    "req_id": req_id,
                     "rel_s": round(t0 - self.t_start, 3),
                     "replica": rep.replica_id,
                     "is_canary": is_canary,

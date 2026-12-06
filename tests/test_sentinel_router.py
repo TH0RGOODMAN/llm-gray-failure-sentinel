@@ -336,6 +336,11 @@ def test_cross_layer_nvml_breaks_symmetric_time_slicing_ambiguity() -> None:
     assert rep.hw_telemetry_active is True
     assert abs(rep.baseline_power_w - 363.5) < 1e-6
 
+    # Nominal steady-state after warmup must stay HEALTHY (never misclassified as PCIE_DMA_OR_HOST_STALL)
+    rep.update_from_stream(94.0, 12.6, 16.8)
+    assert rep.diagnosed_mode == "HEALTHY"
+    assert rep.quarantined is False
+
     # Case A: Symmetric ~2.1x latency slowdown WITH NVML power surge (508W) & starved mem controller (47.5%)
     rep.ingest_hardware_telemetry(power_w=508.6, mem_bw_util_pct=47.5, gpu_util_pct=99.0, sm_clock_mhz=2355.0, temp_c=74.0)
     for _ in range(4):
@@ -343,10 +348,11 @@ def test_cross_layer_nvml_breaks_symmetric_time_slicing_ambiguity() -> None:
     assert rep.diagnosed_mode == "SM_COMPUTE_CONTENTION"
     assert rep.quarantined is True
 
-    # Recover back to nominal
+    # Recover back to nominal -> must immediately clear BOTH quarantine AND fault diagnosis!
     rep.ingest_hardware_telemetry(power_w=362.0, mem_bw_util_pct=74.5, gpu_util_pct=90.0, sm_clock_mhz=2400.0, temp_c=65.0)
     rep.update_from_stream(92.0, 12.4, 16.2)
     assert rep.quarantined is False
+    assert rep.diagnosed_mode == "HEALTHY"
 
     # Case B: Same ~2.1x latency slowdown WITH NVML memory-controller saturation (81.0%) at lower power (325W)
     rep.ingest_hardware_telemetry(power_w=325.4, mem_bw_util_pct=81.0, gpu_util_pct=94.0, sm_clock_mhz=2415.0, temp_c=63.0)
@@ -354,6 +360,30 @@ def test_cross_layer_nvml_breaks_symmetric_time_slicing_ambiguity() -> None:
         rep.update_from_stream(195.0, 26.6, 45.9)
     assert rep.diagnosed_mode == "VRAM_BW_DEGRADATION"
     assert rep.quarantined is True
+
+    # Recover again, then test Case C: PCIe DMA congestion (normal TTFT, mild TPOT, elevated ITL P95 jitter + mild mem drop)
+    rep.ingest_hardware_telemetry(power_w=362.0, mem_bw_util_pct=74.5, gpu_util_pct=90.0, sm_clock_mhz=2400.0, temp_c=64.0)
+    for _ in range(2):
+        rep.update_from_stream(92.0, 12.4, 16.2)
+    assert rep.diagnosed_mode == "HEALTHY"
+    rep.ingest_hardware_telemetry(power_w=322.7, mem_bw_util_pct=66.9, gpu_util_pct=88.0, sm_clock_mhz=2400.0, temp_c=63.0)
+    for _ in range(3):
+        rep.update_from_stream(92.5, 13.84, 23.2)
+    assert rep.diagnosed_mode == "PCIE_DMA_OR_HOST_STALL"
+
+    # Case D: Power-capped GPU (e.g., 72W PCIe L4 / 200W A10G) where board power stays at TDP cap (72W -> 72W)
+    # while Tensor-Core GEMM contention pulls SM boost clocks down >12% (2040 -> 1620 MHz) without VRAM saturation
+    rep_l4 = sr.ReplicaHealthState(replica_id="replica-l4", url="http://127.0.0.1:8003")
+    for _ in range(5):
+        rep_l4.ingest_hardware_telemetry(power_w=71.5, mem_bw_util_pct=78.0, gpu_util_pct=95.0, sm_clock_mhz=2040.0, temp_c=68.0)
+        rep_l4.update_from_stream(290.0, 68.0, 88.0)
+    rep_l4.update_from_stream(295.0, 69.0, 89.0)
+    assert rep_l4.diagnosed_mode == "HEALTHY"
+    rep_l4.ingest_hardware_telemetry(power_w=72.0, mem_bw_util_pct=76.0, gpu_util_pct=99.0, sm_clock_mhz=1620.0, temp_c=74.0)
+    for _ in range(3):
+        rep_l4.update_from_stream(580.0, 145.0, 185.0)
+    assert rep_l4.diagnosed_mode == "SM_COMPUTE_CONTENTION"
+    assert rep_l4.quarantined is True
 
 
 @pytest.mark.asyncio
@@ -397,6 +427,18 @@ async def test_nvml_sidecar_poller_and_telemetry_webhook_closed_loop() -> None:
                 assert p_ok.status == 200
             async with session.post(f"{rt_url}/sentinel/telemetry", json={"replica_id": "missing"}) as p_404:
                 assert p_404.status == 404
+
+            # Verify X-Request-Id header passthrough and history correlation
+            async with session.post(
+                f"{rt_url}/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "ping"}], "stream": False},
+                headers={"X-Request-Id": "req-corr-001"},
+            ) as c_ok:
+                assert c_ok.status == 200
+                assert c_ok.headers.get("X-Request-Id") == "req-corr-001"
+            async with session.get(f"{rt_url}/sentinel/history") as h_resp:
+                recs = (await h_resp.json())["records"]
+            assert any(r.get("req_id") == "req-corr-001" for r in recs)
     finally:
         await rt_run.cleanup()
         await run0.cleanup()

@@ -119,4 +119,8 @@ python src/demo_local.py
 # 2. Re-verify all paper/report numbers & figures directly from raw CSV traces
 python src/evaluate_metrics.py --results-dir ./results
 python src/make_figures.py --results-dir ./results --figures-dir ./figures
+
+# 3. Run zero-proxy dual-physical-GPU failover benchmark with live NVML /telemetry sidecars
+python src/run_sentinel_experiments.py --serve-sidecar --gpu-index 0 --sidecar-port 8012
+python src/run_sentinel_experiments.py --external-replicas --isolation-mode dual_gpu --out-dir ./results
 ```
