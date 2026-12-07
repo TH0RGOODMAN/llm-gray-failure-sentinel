@@ -1,4 +1,4 @@
-# Sentinel-Router：面向多副本大模型推理的跨层“灰故障”指纹诊断与自愈负载均衡器（96GB Blackwell 实测）
+# Sentinel-Router：面向多副本大模型推理的跨层“灰故障”指纹诊断与自愈负载均衡器（96GB Blackwell + 双独立物理 L4 真机实测）
 
 [![CI](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/TH0RGOODMAN/llm-gray-failure-sentinel/actions/workflows/ci.yml)
 

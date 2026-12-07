@@ -79,6 +79,7 @@ def classify_cross_layer_mode(
         base_sm_clock_mhz > 300.0
         and sm_clock_mhz > 0.0
         and (sm_clock_mhz / base_sm_clock_mhz) < 0.75
+        and (ttft_ratio >= 1.18 or tpot_ratio >= 1.15)
     )
     if ttft_ratio >= 1.50 or tpot_ratio >= 1.48 or clock_throttled:
         pwr_surge = base_power_w > 15.0 and power_w >= max(base_power_w * 1.15, base_power_w + 8.0)
@@ -205,7 +206,8 @@ class ReplicaHealthState:
         self.latest_sm_clock_mhz = float(sm_clock_mhz)
         self.latest_temp_c = float(temp_c)
 
-        if len(self._calib_powers) < 5 and not self.quarantined and self.health_score >= 0.85:
+        is_active_sample = self.inflight > 0 or gpu_util_pct >= 5.0 or mem_bw_util_pct >= 5.0
+        if is_active_sample and len(self._calib_powers) < 5 and not self.quarantined and self.health_score >= 0.85:
             if power_w > 1.0:
                 self._calib_powers.append(float(power_w))
                 sp = sorted(self._calib_powers)
@@ -278,8 +280,14 @@ class ReplicaHealthState:
         # Composite latency + optional NVML physical sensor penalty
         excess = max(0.0, 0.45 * (ttft_ratio - 1.15) + 0.55 * (tpot_ratio - 1.12))
         if fresh_hw:
-            # Proactive clock-throttling / thermal penalty even before queue buildup explodes
-            if self.baseline_sm_clock_mhz > 300.0 and 0.0 < self.latest_sm_clock_mhz < 0.72 * self.baseline_sm_clock_mhz:
+            # Proactive clock-throttling / thermal penalty under active load (ignoring idle P8 clock step-down)
+            active_clock_droop = (
+                self.baseline_sm_clock_mhz > 300.0
+                and 0.0 < self.latest_sm_clock_mhz < 0.72 * self.baseline_sm_clock_mhz
+                and (self.inflight > 0 or self.latest_gpu_util_pct >= 35.0 or ttft_ratio >= 1.15 or tpot_ratio >= 1.12)
+                and (ttft_ratio >= 1.12 or tpot_ratio >= 1.10 or self.latest_temp_c >= 82.0)
+            )
+            if active_clock_droop:
                 clk_drop = 0.72 - (self.latest_sm_clock_mhz / self.baseline_sm_clock_mhz)
                 excess += 1.2 * clk_drop
             if self.latest_temp_c >= 85.0:

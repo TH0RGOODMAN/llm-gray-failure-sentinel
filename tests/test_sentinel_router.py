@@ -483,4 +483,34 @@ def test_v1_1_zero_proxy_dual_physical_gpu_artifacts() -> None:
     assert all(r["mode_after"] == "SM_COMPUTE_CONTENTION" for r in p2_r1_sent)
 
 
+def test_idle_pstate_downclock_and_idle_polls_do_not_false_trigger() -> None:
+    """
+    Regression test for idle GPU P-state downclocking & pre-traffic idle NVML polling:
+    1) Pre-traffic idle polls (gpu_util=0%, mem_bw=0%, P8 210 MHz, 28W) must not lock nominal baselines.
+    2) A nominal request completion (ttft_ratio ~ 0.99, tpot_ratio ~ 1.00) coinciding with an idle P8
+       SM clock reading (~855 MHz vs 2040 MHz boost) must stay HEALTHY with health_score == 1.0.
+    """
+    rep = sr.ReplicaHealthState(replica_id="replica-1", url="http://127.0.0.1:8002")
+    # 6 pre-traffic idle polls before any request arrives
+    for _ in range(6):
+        rep.ingest_hardware_telemetry(power_w=28.0, mem_bw_util_pct=0.0, gpu_util_pct=0.0, sm_clock_mhz=210.0, temp_c=42.0)
+    assert rep.baseline_power_w == 0.0
+    assert rep.baseline_sm_clock_mhz == 0.0
+
+    # Active warmup on 72W L4 (~70.4W, 100% mem BW, 2040 MHz boost, ~285ms TTFT, ~71.46ms TPOT)
+    for _ in range(5):
+        rep.ingest_hardware_telemetry(power_w=70.4, mem_bw_util_pct=100.0, gpu_util_pct=96.0, sm_clock_mhz=2040.0, temp_c=66.0)
+        rep.update_from_stream(285.34, 71.46, 89.0)
+    assert abs(rep.baseline_power_w - 70.4) < 1e-6
+    assert abs(rep.baseline_sm_clock_mhz - 2040.0) < 1e-6
+
+    # Request completes nominally (283.09ms TTFT, 71.46ms TPOT) right as GPU steps down to P8 855 MHz idle clock
+    rep.ingest_hardware_telemetry(power_w=71.88, mem_bw_util_pct=100.0, gpu_util_pct=0.0, sm_clock_mhz=855.0, temp_c=65.0)
+    rep.update_from_stream(283.09, 71.46, 89.0)
+    assert rep.diagnosed_mode == "HEALTHY"
+    assert rep.health_score == 1.0
+    assert rep.quarantined is False
+
+
+
 
