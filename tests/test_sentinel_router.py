@@ -462,9 +462,25 @@ def test_v1_1_zero_proxy_dual_physical_gpu_artifacts() -> None:
     assert sent["phase2_user_slo_pct"]["mean"] > li["phase2_user_slo_pct"]["mean"] > rr["phase2_user_slo_pct"]["mean"]
     assert sent["phase2_user_slo_pct"]["mean"] >= 85.0
     assert sent["phase2_non_canary_leak_pct"]["mean"] < 15.0
-    assert sent["phase3_recovered_r1_share_pct"]["mean"] >= 40.0
+    assert sent["phase3_recovered_r1_share_pct"]["mean"] >= 45.0
 
-    csv_lines = (RES_DIR / "exp2_physical_isolation_traces.csv").read_text(encoding="utf-8").strip().splitlines()
-    assert len(csv_lines) == 757  # header + 756 real streaming requests across 3 seeds x 3 policies
+    import csv
+    with open(RES_DIR / "exp2_physical_isolation_traces.csv", encoding="utf-8") as cf:
+        rows = list(csv.DictReader(cf))
+    assert len(rows) == 756  # 756 real streaming requests across 3 seeds x 3 policies
+    # Requests completing strictly inside Phase 1 Healthy (< 7.0s) must have ZERO false PCIe stalls
+    # and >= 97% HEALTHY classification over live trans-Pacific QUIC streaming
+    pre_fault = [r for r in rows if float(r["send_s"]) + float(r["e2e_ms"]) / 1000.0 < 7.0]
+    assert len(pre_fault) >= 90
+    assert all(r["mode_after"] != "PCIE_DMA_OR_HOST_STALL" for r in pre_fault)
+    assert sum(1 for r in pre_fault if r["mode_after"] == "HEALTHY") / len(pre_fault) >= 0.97
+    # Degraded physical Replica-1 during Phase 2 under Sentinel must diagnose SM_COMPUTE_CONTENTION
+    p2_r1_sent = [
+        r for r in rows
+        if r["policy"] == "sentinel" and r["phase"] == "Phase2_GrayFault" and r["routed_replica"] == "replica-1"
+    ]
+    assert len(p2_r1_sent) >= 3
+    assert all(r["mode_after"] == "SM_COMPUTE_CONTENTION" for r in p2_r1_sent)
+
 
 

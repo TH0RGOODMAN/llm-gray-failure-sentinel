@@ -310,6 +310,70 @@ def plot_fig4(eval_m: dict, out_dir: Path) -> None:
     save_both(fig, out_dir / "fig4_confusion_and_canary_tradeoff")
 
 
+def plot_fig5(phys_json: dict, phys_traces: list[dict], out_dir: Path) -> None:
+    agg = phys_json["aggregated_3seeds"]
+    pols = ["round_robin", "least_inflight", "sentinel"]
+    labels = ["Round-Robin\n(Stateless)", "Least-Inflight\n(Active Conn)", "Sentinel-Router\n(v1.1 Live NVML)"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.0), gridspec_kw={"width_ratios": [1.05, 1.30]})
+    clean_ax(ax1)
+    clean_ax(ax2)
+
+    x = np.arange(3)
+    w = 0.35
+    slo_m = [agg[p]["phase2_user_slo_pct"]["mean"] for p in pols]
+    slo_s = [agg[p]["phase2_user_slo_pct"]["std"] for p in pols]
+    leak_m = [agg[p]["phase2_non_canary_leak_pct"]["mean"] for p in pols]
+    leak_s = [agg[p]["phase2_non_canary_leak_pct"]["std"] for p in pols]
+
+    b1 = ax1.bar(x - w / 2, slo_m, yerr=slo_s, capsize=4, width=w, color=PALETTE["teal"], edgecolor="black", linewidth=1.2, label="Fault-Window User SLO (%)")
+    b2 = ax1.bar(x + w / 2, leak_m, yerr=leak_s, capsize=4, width=w, color=PALETTE["crimson"], edgecolor="black", linewidth=1.2, hatch="//", label="Non-Canary Straggler Leak (%)")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels)
+    ax1.set_ylabel("Percentage of Requests (%)")
+    ax1.set_ylim(0, 112)
+    ax1.grid(axis="y", linestyle=":", alpha=0.4)
+    for b, m in zip(b1, slo_m):
+        ax1.text(b.get_x() + b.get_width() / 2, m + 3.5, f"{m:.1f}%", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=PALETTE["teal"])
+    for b, m in zip(b2, leak_m):
+        ax1.text(b.get_x() + b.get_width() / 2, m + 3.0, f"{m:.1f}%", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=PALETTE["crimson"])
+    ax1.legend(loc="upper left", fontsize=8.8)
+    ax1.set_title("(a) 2x Physical L4 Zero-Proxy 3-Seed Ablation (756 Streams)")
+
+    rr = [r for r in phys_traces if int(r["seed"]) == 103 and r["policy"] == "round_robin"]
+    sn = [r for r in phys_traces if int(r["seed"]) == 103 and r["policy"] == "sentinel"]
+    ax2.axvspan(7.0, 20.5, color="#FADBD8", alpha=0.38, label="Physical Node-1 CUDA Contention (7.0s - 20.5s)")
+    ax2.scatter(
+        [float(r["send_s"]) for r in rr],
+        [float(r["e2e_ms"]) / 1000.0 for r in rr],
+        c=PALETTE["red"], marker="x", s=40, alpha=0.72, label="Round-Robin E2E Latency (s)",
+    )
+    sn_u = [r for r in sn if int(r["is_canary"]) == 0]
+    sn_c = [r for r in sn if int(r["is_canary"]) == 1]
+    ax2.scatter(
+        [float(r["send_s"]) for r in sn_u],
+        [float(r["e2e_ms"]) / 1000.0 for r in sn_u],
+        c=PALETTE["navy"], marker="o", s=34, alpha=0.88, label="Sentinel User E2E Latency (s)",
+    )
+    if sn_c:
+        ax2.scatter(
+            [float(r["send_s"]) for r in sn_c],
+            [float(r["e2e_ms"]) / 1000.0 for r in sn_c],
+            c=PALETTE["amber"], marker="*", s=140, edgecolors="black", linewidths=0.8, zorder=5,
+            label="Canary Auto-Heal Probe",
+        )
+    ax2.axhline(phys_json["slo_criteria"]["e2e_max_ms"] / 1000.0, color=PALETTE["crimson"], linestyle="--", linewidth=1.3, label="Calibrated E2E SLO (4.41 s)")
+    ax2.set_xlabel("Elapsed Experiment Time (s)")
+    ax2.set_ylabel("End-to-End Request Latency (s)")
+    ax2.set_ylim(1.8, 10.3)
+    ax2.grid(True, linestyle=":", alpha=0.45)
+    ax2.legend(loc="upper right", fontsize=8.3, ncol=2)
+    ax2.set_title("(b) Dual-Physical-GPU Isolation & Auto-Healing Trajectory (Seed 103)")
+
+    fig.tight_layout()
+    save_both(fig, out_dir / "fig5_dual_physical_gpu_validation")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", required=True)
@@ -331,7 +395,16 @@ def main() -> None:
     plot_fig2(traces, fig_dir)
     plot_fig3(eval_m, fig_dir)
     plot_fig4(eval_m, fig_dir)
-    print(f"Generated 4 publication-grade figures in {fig_dir}")
+    phys_json_path = res_dir / "exp2_physical_isolation_3seeds.json"
+    phys_csv_path = res_dir / "exp2_physical_isolation_traces.csv"
+    if phys_json_path.exists() and phys_csv_path.exists():
+        phys_json = json.loads(phys_json_path.read_text(encoding="utf-8"))
+        with open(phys_csv_path, encoding="utf-8") as fp:
+            phys_traces = list(csv.DictReader(fp))
+        plot_fig5(phys_json, phys_traces, fig_dir)
+        print(f"Generated 5 publication-grade figures in {fig_dir}")
+    else:
+        print(f"Generated 4 publication-grade figures in {fig_dir}")
 
 
 if __name__ == "__main__":

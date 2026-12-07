@@ -18,7 +18,7 @@
 2. **双真实 `vLLM` 副本三阶段故障隔离与金丝雀自愈（含 96GB Blackwell 与 `v1.1` 零代理双独立物理 L4 GPU 验证，共 `1,512` 条真实请求流）**：
    - 设计融合**在途超时惩罚（In-Flight Stall Penalty）**、**首字到达即时熔断**、**实时 NVML 跨层归因**与**周期性单请求金丝雀探路（Canary Probing, `2.4s`）**的 `Sentinel-Router`：
    - **96GB Blackwell 双 `vLLM` 基线（3 随机种子，756 条流）**：故障窗口期慢卡用户流量泄漏由 `48.7%` 压降至 **`9.5%`（削减 `80.5%`）**，故障期用户 SLO 达标率由 **`51.3%` 提升至 `90.5%`**，用户 P90 首字延迟由 `432.1 ms` 压缩 **`4.6 倍`**至 **`93.2 ms`**，故障消除后约 **`2.0s`** 自动恢复 **`53.3%`** 均衡分担。
-   - **`v1.1` 零软件代理双独立物理 GPU 实测（`2 × NVIDIA L4 24GB`，[`results/exp2_physical_isolation_3seeds.json`](./results/exp2_physical_isolation_3seeds.json)，756 条流）**：彻底移除软件延迟代理，`Node-0` 运行纯净 `vLLM Replica-0`，独立物理卡 `Node-1` 运行 `vLLM Replica-1` 并在故障期注入真实 CUDA Tensor Core GEMM + GDDR6 带宽干扰核（TPOT 由 `62.0 ms` 物理劣化至 `175.0 ms`）及实时 `/telemetry` NVML Sidecar；`Sentinel-Router` 将慢卡非探测泄漏率由 `Round-Robin` 的 `48.72%` / `Least-Inflight` 的 `33.33%` 压降至 **`12.91%`（较轮询削减 `73.5%`）**，故障期用户 SLO 达标率由 **`56.41%` / `69.23%` 跃升至 `87.09%`**（全周期 SLO **`90.48%`**），用户 P90 TTFT 降低 **`39.4%`**（`621.9 ms → 377.1 ms`），故障解除后自动自愈恢复负载分担（`44.44%`）。
+   - **`v1.1` 零软件代理双独立物理 GPU 实测（`2 × NVIDIA L4 24GB`，[`results/exp2_physical_isolation_3seeds.json`](./results/exp2_physical_isolation_3seeds.json)，756 条流）**：彻底移除软件延迟代理，`Node-0` 运行纯净 `vLLM Replica-0`，独立物理卡 `Node-1` 运行 `vLLM Replica-1` 并在故障期注入真实 CUDA Tensor Core GEMM + GDDR6 带宽干扰核（TPOT 由 `68.8 ms` 物理劣化至 `152–182 ms`，实时归因为 `SM_COMPUTE_CONTENTION`）及实时 `/telemetry` NVML Sidecar；`Sentinel-Router` 将慢卡非探测泄漏率由 `Round-Robin` 的 `48.72%` / `Least-Inflight` 的 `33.33%` 压降至 **`12.82%`（较轮询削减 `73.7%`）**，故障期用户 SLO 达标率由 **`55.56%` / `70.08%` 跃升至 `87.18%`**（全周期 SLO **`89.68%`**），用户 P90 TTFT 降低 **`42.9%`**（`582.6 ms → 332.5 ms`），故障解除后自动自愈恢复均衡分担（**`48.89%`**）。
 
 ---
 
@@ -42,3 +42,5 @@ python src/demo_local.py
   ![图3](./figures/fig3_router_ablation_3seeds.png)
 - **图 4：跨层故障分类混淆矩阵（91.1%）与金丝雀探测周期权衡曲线**  
   ![图4](./figures/fig4_confusion_and_canary_tradeoff.png)
+- **图 5：`v1.1` 零软件代理双独立物理 L4 GPU 故障隔离与金丝雀自愈轨迹（3 随机种子，756 条流）**  
+  ![图5](./figures/fig5_dual_physical_gpu_validation.png)
